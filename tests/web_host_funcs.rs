@@ -13,14 +13,14 @@ wasm_bindgen_test_configure!(run_in_browser);
 
 crosscomponent::flags! {
     /// flags perms { read, write, exec }
-    struct Perms { const READ; const WRITE; const EXEC; }
+    struct Perms { const READ = "read"; const WRITE = "write"; const EXEC = "exec"; }
 }
 
 crosscomponent::flags! {
     /// Ten flags: a 16-bit canonical layout.
     struct Wide {
-        const W0; const W1; const W2; const W3; const W4;
-        const W5; const W6; const W7; const W8; const W9;
+        const W0 = "w0"; const W1 = "w1"; const W2 = "w2"; const W3 = "w3"; const W4 = "w4";
+        const W5 = "w5"; const W6 = "w6"; const W7 = "w7"; const W8 = "w8"; const W9 = "w9";
     }
 }
 
@@ -198,7 +198,7 @@ async fn setup() -> (Store<State>, Instance, Instance) {
 
 #[wasm_bindgen_test]
 async fn host_error_traps_guest_and_is_returned() {
-    let (mut store, app, _) = setup().await;
+    let (mut store, app, doubler) = setup().await;
     let try_fail = app
         .get_typed_func::<(u32,), (u32,)>(&mut store, "try-fail")
         .unwrap();
@@ -212,9 +212,12 @@ async fn host_error_traps_guest_and_is_returned() {
         matches!(&err, Error::Host(e) if e.to_string() == "host refused code 7"),
         "{err}"
     );
-    // The instance isn't left "on the stack" after the trap.
-    assert_eq!(add1.call(&mut store, (1,)).unwrap(), (2,));
-    assert_eq!(add1.call_async(&mut store, (2,)).await.unwrap(), (3,));
+    // The guest trapped, so nothing in the store may be entered again.
+    assert!(add1.call_async(&mut store, (2,)).await.is_err());
+    let double = doubler
+        .get_typed_func::<(u32,), (u32,)>(&mut store, "double")
+        .unwrap();
+    assert!(double.call_async(&mut store, (4,)).await.is_err());
     assert_eq!(store.data().calls, ["fail 0", "fail 7"]);
 }
 
@@ -267,8 +270,8 @@ async fn reentering_the_caller_is_an_error() {
         matches!(&err, Error::Trap(m) if m.contains("already on the stack")),
         "{err}"
     );
-    // Both work again afterwards.
-    assert_eq!(add1.call(&mut store, (1,)).unwrap(), (2,));
+    // The host function returned that error, which trapped the store.
+    assert!(add1.call_async(&mut store, (1,)).await.is_err());
 }
 
 #[wasm_bindgen_test]
@@ -285,8 +288,8 @@ async fn async_host_function_uses_store_and_fails() {
         "{err}"
     );
     assert_eq!(store.data().calls, ["waited 3", "waited 15"]);
-    let (s,) = wait.call_async(&mut store, (1,)).await.unwrap();
-    assert_eq!(s, "slept 1 ms");
+    // The failure trapped the store.
+    assert!(wait.call_async(&mut store, (1,)).await.is_err());
 }
 
 #[wasm_bindgen_test]
@@ -331,18 +334,19 @@ const EXITER: &str = r#"
 #[wasm_bindgen_test]
 async fn wasi_exit_is_an_error_with_the_status() {
     let engine = Engine::new(&Config::default()).unwrap();
-    let mut store = Store::new(&engine, WasiCtx::capturing());
+    let c = Component::new(&engine, &wat::parse_str(EXITER).unwrap()).unwrap();
     let mut linker = Linker::new(&engine);
     wasi::add_to_linker(&mut linker).unwrap();
-    let c = Component::new(&engine, &wat::parse_str(EXITER).unwrap()).unwrap();
-    let inst = linker.instantiate_async(&mut store, &c).await.unwrap();
-    let run = inst
-        .get_typed_func::<(bool,), ()>(&mut store, "run")
-        .unwrap();
-    let err = run.call_async(&mut store, (false,)).await.unwrap_err();
-    assert!(matches!(err, Error::Exit(0)), "{err}");
-    let err = run.call_async(&mut store, (true,)).await.unwrap_err();
-    assert!(matches!(err, Error::Exit(1)), "{err}");
+    // Exiting unwinds the guest like a trap, so each run gets a fresh store.
+    for (fail, code) in [(false, 0), (true, 1)] {
+        let mut store = Store::new(&engine, WasiCtx::capturing());
+        let inst = linker.instantiate_async(&mut store, &c).await.unwrap();
+        let run = inst
+            .get_typed_func::<(bool,), ()>(&mut store, "run")
+            .unwrap();
+        let err = run.call_async(&mut store, (fail,)).await.unwrap_err();
+        assert!(matches!(err, Error::Exit(c) if c == code), "{err}");
+    }
 }
 
 #[wasm_bindgen_test]

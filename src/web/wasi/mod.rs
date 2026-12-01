@@ -1,6 +1,6 @@
 //! WASI preview 2 for the browser: the small part that's useful, plus stubs.
 //!
-//! [`add_to_linker`] defines:
+//! `add_to_linker` (wasm32 only) defines:
 //! - `wasi:cli/{environment, exit, stdin, stdout, stderr, terminal-*}`
 //! - `wasi:io/{error, poll, streams}` (output streams write to the browser
 //!   console, line-buffered, or into a capture buffer)

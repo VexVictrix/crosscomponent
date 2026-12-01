@@ -256,20 +256,27 @@ pub const fn flags_size(n: usize) -> u32 {
 }
 
 /// Define a Rust type for a WIT `flags` type, usable in host functions and
-/// typed exports. Flags are matched by position, so declare them in the
-/// WIT's order.
+/// typed exports on both backends. Declare the flags in the WIT's order,
+/// each with its WIT name (the native backend checks names; the browser
+/// matches by position).
 ///
 /// ```ignore
 /// crosscomponent::flags! {
 ///     /// flags permissions { read, write, exec }
-///     pub struct Permissions { const READ; const WRITE; const EXEC; }
+///     pub struct Permissions {
+///         const READ = "read";
+///         const WRITE = "write";
+///         const EXEC = "exec";
+///     }
 /// }
 /// let rw = Permissions::READ | Permissions::WRITE;
 /// assert!(rw.contains(Permissions::READ));
 /// ```
 #[macro_export]
 macro_rules! flags {
-    ($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* const $flag:ident;)* }) => {
+    ($(#[$m:meta])* $vis:vis struct $name:ident {
+        $($(#[$fm:meta])* const $flag:ident = $wit:literal;)*
+    }) => {
         $(#[$m])*
         #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
         $vis struct $name(u32);
@@ -369,18 +376,92 @@ macro_rules! flags {
                 Self::from_bits_truncate(u32::from_le_bytes(b))
             }
         }
+
+        // Natively: wasmtime's traits, delegated to a flags type that
+        // wasmtime's own macro generates (it typechecks the names).
+        #[cfg(not(target_arch = "wasm32"))]
+        const _: () = {
+            use $crate::__private::wasmtime;
+            use wasmtime::component::__internal as wi;
+            wasmtime::component::flags! {
+                Hidden { $(#[component(name = $wit)] const $flag;)* }
+            }
+            impl $name {
+                fn __to_hidden(self) -> Hidden {
+                    let mut h = Hidden::empty();
+                    $(if self.contains(Self::$flag) { h |= Hidden::$flag; })*
+                    h
+                }
+                fn __from_hidden(h: Hidden) -> Self {
+                    let mut s = Self::empty();
+                    $(if h.contains(Hidden::$flag) { s.insert(Self::$flag); })*
+                    s
+                }
+            }
+            unsafe impl wasmtime::component::ComponentType for $name {
+                type Lower = <Hidden as wasmtime::component::ComponentType>::Lower;
+                const ABI: wi::CanonicalAbiInfo =
+                    <Hidden as wasmtime::component::ComponentType>::ABI;
+                fn typecheck(
+                    ty: &wi::InterfaceType,
+                    types: &wi::InstanceType<'_>,
+                ) -> wasmtime::Result<()> {
+                    <Hidden as wasmtime::component::ComponentType>::typecheck(ty, types)
+                }
+            }
+            unsafe impl wasmtime::component::Lower for $name {
+                fn linear_lower_to_flat<U>(
+                    &self,
+                    cx: &mut wi::LowerContext<'_, U>,
+                    ty: wi::InterfaceType,
+                    dst: &mut ::core::mem::MaybeUninit<Self::Lower>,
+                ) -> wasmtime::Result<()> {
+                    <Hidden as wasmtime::component::Lower>::linear_lower_to_flat(
+                        &self.__to_hidden(), cx, ty, dst,
+                    )
+                }
+                fn linear_lower_to_memory<U>(
+                    &self,
+                    cx: &mut wi::LowerContext<'_, U>,
+                    ty: wi::InterfaceType,
+                    offset: usize,
+                ) -> wasmtime::Result<()> {
+                    <Hidden as wasmtime::component::Lower>::linear_lower_to_memory(
+                        &self.__to_hidden(), cx, ty, offset,
+                    )
+                }
+            }
+            unsafe impl wasmtime::component::Lift for $name {
+                fn linear_lift_from_flat(
+                    cx: &mut wi::LiftContext<'_>,
+                    ty: wi::InterfaceType,
+                    src: &Self::Lower,
+                ) -> wasmtime::Result<Self> {
+                    <Hidden as wasmtime::component::Lift>::linear_lift_from_flat(cx, ty, src)
+                        .map(Self::__from_hidden)
+                }
+                fn linear_lift_from_memory(
+                    cx: &mut wi::LiftContext<'_>,
+                    ty: wi::InterfaceType,
+                    bytes: &[u8],
+                ) -> wasmtime::Result<Self> {
+                    <Hidden as wasmtime::component::Lift>::linear_lift_from_memory(cx, ty, bytes)
+                        .map(Self::__from_hidden)
+                }
+            }
+        };
     };
 }
 
 #[cfg(test)]
 mod flags_tests {
     crate::flags! {
-        struct Small { const A; const B; const C; }
+        struct Small { const A = "a"; const B = "b"; const C = "c"; }
     }
     crate::flags! {
         struct Wide {
-            const F0; const F1; const F2; const F3; const F4; const F5; const F6; const F7;
-            const F8; const F9;
+            const F0 = "f0"; const F1 = "f1"; const F2 = "f2"; const F3 = "f3"; const F4 = "f4";
+            const F5 = "f5"; const F6 = "f6"; const F7 = "f7"; const F8 = "f8"; const F9 = "f9";
         }
     }
 

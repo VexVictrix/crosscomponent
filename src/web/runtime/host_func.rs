@@ -319,6 +319,10 @@ pub(crate) struct HostState<T> {
     /// calling a host function). The component model forbids re-entering
     /// an instance that's on the stack.
     pub on_stack: Vec<bool>,
+    /// A guest in this store trapped: nothing in it may be entered again.
+    /// Matches wasmtime, which poisons the whole store, since a trap can
+    /// leave state shared between instances (handle tables) inconsistent.
+    pub trapped: bool,
 }
 
 impl<T> HostState<T> {
@@ -332,6 +336,7 @@ impl<T> HostState<T> {
             host_dtors: Vec::new(),
             trap: None,
             on_stack: Vec::new(),
+            trapped: false,
         }
     }
 
@@ -399,11 +404,16 @@ impl<T> HostState<T> {
     #[inline(always)]
     pub fn enter_instance(&mut self, id: u32) -> Result<()> {
         let slot = &mut self.on_stack[id as usize];
-        if *slot {
-            return Err(reentry_error());
+        if *slot || self.trapped {
+            return Err(reentry_error(self.trapped));
         }
         *slot = true;
         Ok(())
+    }
+
+    /// A guest trapped: refuse to enter anything in this store from now on.
+    pub fn poison(&mut self) {
+        self.trapped = true;
     }
 
     #[inline(always)]
@@ -413,8 +423,12 @@ impl<T> HostState<T> {
 }
 
 #[cold]
-fn reentry_error() -> Error {
-    Error::Trap("cannot enter a component instance that is already on the stack".into())
+fn reentry_error(trapped: bool) -> Error {
+    Error::Trap(if trapped {
+        "cannot enter component instance: a guest in this store trapped".into()
+    } else {
+        "cannot enter a component instance that is already on the stack".into()
+    })
 }
 
 impl<T: 'static> Dispatch for Store<T> {

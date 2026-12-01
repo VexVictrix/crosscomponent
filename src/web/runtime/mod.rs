@@ -804,6 +804,7 @@ impl<P: Lower, R: Lift> TypedFunc<P, R> {
         let _again = host_func::enter(store);
         store.host.leave_instance(self.instance);
         if let Err(e) = settled {
+            store.host.poison();
             return Err(store.host.trap.take().unwrap_or_else(|| trap_error(e)));
         }
         drop(cx);
@@ -948,6 +949,7 @@ impl Func {
         let _again = host_func::enter(store);
         store.host.leave_instance(self.instance);
         if let Err(e) = settled {
+            store.host.poison();
             return Err(store.host.trap.take().unwrap_or_else(|| trap_error(e)));
         }
         drop(cx);

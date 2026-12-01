@@ -248,6 +248,18 @@ impl Gen<'_> {
         let abi = quote!(#rt::web::runtime::host_abi);
         let typed = quote!(#rt::shared::typed);
         let vt = quote!(#rt::shared::abi::ValType);
+        // Natively, wasmtime's derives (which also typecheck names).
+        let wt = quote!(#rt::__private::wasmtime);
+        let native_derive = |style: TokenStream| {
+            quote! {
+                #[cfg_attr(not(target_arch = "wasm32"), derive(
+                    #wt::component::ComponentType, #wt::component::Lower, #wt::component::Lift
+                ))]
+                #[cfg_attr(not(target_arch = "wasm32"), component(#style))]
+                #[cfg_attr(not(target_arch = "wasm32"), component(wasmtime_crate = #wt))]
+            }
+        };
+        let web = quote!(#[cfg(target_arch = "wasm32")]);
         let item = match &td.kind {
             TypeDefKind::Type(t) => {
                 let t = self.ty(t, Some(&m))?;
@@ -255,6 +267,8 @@ impl Gen<'_> {
             }
             TypeDefKind::Record(r) => {
                 let fields: Vec<Ident> = r.fields.iter().map(|f| snake(&f.name)).collect();
+                let wit_fields: Vec<&str> = r.fields.iter().map(|f| f.name.as_str()).collect();
+                let derive = native_derive(quote!(record));
                 let tys = r
                     .fields
                     .iter()
@@ -262,13 +276,20 @@ impl Gen<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 quote! {
                     #[derive(Debug, Clone, PartialEq)]
-                    pub struct #name { #(pub #fields: #tys,)* }
+                    #derive
+                    pub struct #name {
+                        #(
+                            #[cfg_attr(not(target_arch = "wasm32"), component(name = #wit_fields))]
+                            pub #fields: #tys,
+                        )*
+                    }
 
                     impl #ct for #name {
                         fn ty() -> #vt { #vt::Record(vec![#(<#tys as #ct>::ty()),*]) }
                         const SIZE: u32 = #typed::record_layout(&[#((<#tys as #ct>::SIZE, <#tys as #ct>::ALIGN)),*]).0;
                         const ALIGN: u32 = #typed::record_layout(&[#((<#tys as #ct>::SIZE, <#tys as #ct>::ALIGN)),*]).1;
                     }
+                    #web
                     unsafe impl #abi::Lower for #name {
                         #[allow(unused_assignments, unused_mut)]
                         unsafe fn store(&self, dst: *mut u8, cx: &mut #abi::LowerCx) {
@@ -280,6 +301,7 @@ impl Gen<'_> {
                             )*
                         }
                     }
+                    #web
                     unsafe impl #abi::Lift for #name {
                         #[allow(unused_assignments, unused_mut)]
                         unsafe fn load(src: *const u8) -> Self {
@@ -297,6 +319,8 @@ impl Gen<'_> {
             TypeDefKind::Enum(e) => {
                 let n = e.cases.len();
                 let cases: Vec<Ident> = e.cases.iter().map(|c| camel(&c.name)).collect();
+                let wit_cases: Vec<&str> = e.cases.iter().map(|c| c.name.as_str()).collect();
+                let derive = native_derive(quote!(enum));
                 let idx: Vec<u32> = (0..n as u32).collect();
                 let (disc, size) = if n <= 256 {
                     (quote!(u8), 1u32)
@@ -306,19 +330,28 @@ impl Gen<'_> {
                 let n32 = n as u32;
                 quote! {
                     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-                    pub enum #name { #(#cases,)* }
+                    #derive
+                    #[repr(#disc)]
+                    pub enum #name {
+                        #(
+                            #[cfg_attr(not(target_arch = "wasm32"), component(name = #wit_cases))]
+                            #cases,
+                        )*
+                    }
 
                     impl #ct for #name {
                         fn ty() -> #vt { #vt::Enum(#n32) }
                         const SIZE: u32 = #size;
                         const ALIGN: u32 = #size;
                     }
+                    #web
                     unsafe impl #abi::Lower for #name {
                         unsafe fn store(&self, dst: *mut u8, _: &mut #abi::LowerCx) {
                             let d: #disc = match self { #(Self::#cases => #idx as #disc,)* };
                             unsafe { (dst as *mut #disc).write_unaligned(d) }
                         }
                     }
+                    #web
                     unsafe impl #abi::Lift for #name {
                         unsafe fn load(src: *const u8) -> Self {
                             match unsafe { (src as *const #disc).read_unaligned() } as u32 {
@@ -344,11 +377,13 @@ impl Gen<'_> {
                 let mut aligns = vec![quote!(1u32)];
                 for (i, c) in v.cases.iter().enumerate() {
                     let cn = camel(&c.name);
+                    let wit_case = c.name.as_str();
+                    let rename = quote!(#[cfg_attr(not(target_arch = "wasm32"), component(name = #wit_case))]);
                     let i = i as u32;
                     match &c.ty {
                         Some(t) => {
                             let t = self.ty(t, Some(&m))?;
-                            decls.push(quote!(#cn(#t)));
+                            decls.push(quote!(#rename #cn(#t)));
                             ty_cases.push(quote!(Some(<#t as #ct>::ty())));
                             stores.push(quote! {
                                 Self::#cn(v) => unsafe {
@@ -361,7 +396,7 @@ impl Gen<'_> {
                             aligns.push(quote!(<#t as #ct>::ALIGN));
                         }
                         None => {
-                            decls.push(quote!(#cn));
+                            decls.push(quote!(#rename #cn));
                             ty_cases.push(quote!(None));
                             stores.push(quote!(Self::#cn => unsafe { (dst as *mut #disc).write_unaligned(#i as #disc) }));
                             loads.push(quote!(#i => Self::#cn));
@@ -374,8 +409,10 @@ impl Gen<'_> {
                         .fold(xs[0].clone(), |acc, x| quote!(#typed::max(#acc, #x)))
                 };
                 let (psize, palign) = (fold(&sizes), fold(&aligns));
+                let derive = native_derive(quote!(variant));
                 quote! {
                     #[derive(Debug, Clone, PartialEq)]
+                    #derive
                     pub enum #name { #(#decls,)* }
 
                     impl #name {
@@ -388,12 +425,14 @@ impl Gen<'_> {
                         const SIZE: u32 = #typed::align_to(Self::PAYLOAD + Self::PAYLOAD_SIZE, Self::ALIGN);
                         const ALIGN: u32 = #typed::max(#dsize, Self::PAYLOAD_ALIGN);
                     }
+                    #web
                     unsafe impl #abi::Lower for #name {
                         #[allow(unused_variables)]
                         unsafe fn store(&self, dst: *mut u8, cx: &mut #abi::LowerCx) {
                             match self { #(#stores,)* }
                         }
                     }
+                    #web
                     unsafe impl #abi::Lift for #name {
                         unsafe fn load(src: *const u8) -> Self {
                             match unsafe { (src as *const #disc).read_unaligned() } as u32 {
@@ -413,10 +452,10 @@ impl Gen<'_> {
                     .iter()
                     .map(|fl| format_ident!("{}", fl.name.replace('-', "_").to_uppercase()))
                     .collect();
-                let docs: Vec<String> = f.flags.iter().map(|fl| format!("`{}`", fl.name)).collect();
+                let wit: Vec<&str> = f.flags.iter().map(|fl| fl.name.as_str()).collect();
                 quote! {
                     #rt::flags! {
-                        pub struct #name { #(#[doc = #docs] const #consts;)* }
+                        pub struct #name { #(const #consts = #wit;)* }
                     }
                 }
             }
@@ -533,7 +572,13 @@ impl Gen<'_> {
                 pub fn #call(&self, store: impl #rt::AsContextMut, #(#names: #tys),*) -> #rt::Result<#ret> {
                     self.#field.call(store, (#(#names,)*))#unwrap
                 }
+                #[cfg(target_arch = "wasm32")]
                 pub async fn #call_async(&self, store: impl #rt::AsContextMut, #(#names: #tys),*) -> #rt::Result<#ret> {
+                    self.#field.call_async(store, (#(#names,)*)).await #unwrap
+                }
+                /// Natively the store's data must be `Send`.
+                #[cfg(not(target_arch = "wasm32"))]
+                pub async fn #call_async(&self, store: impl #rt::AsContextMut<Data: Send>, #(#names: #tys),*) -> #rt::Result<#ret> {
                     self.#field.call_async(store, (#(#names,)*)).await #unwrap
                 }
             });

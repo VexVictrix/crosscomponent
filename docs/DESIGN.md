@@ -4,8 +4,8 @@ Rust-to-Rust WebAssembly **component** linking that runs in the browser with
 **no JavaScript on the call path**, behind an API that can later be backed by
 wasmtime on native hosts.
 
-This document covers the web backend. The native backend is only a constraint
-on API shape for now.
+This document mostly covers the web backend. The native backend (wasmtime)
+is a thin wrapper; phase 7 describes it and the differences that remain.
 
 ---
 
@@ -753,8 +753,62 @@ Chrome and Firefox.
     these adapters don't use p3 task-context slots. Latin-1+UTF-16
     transcoders and 64-bit memories remain unsupported.
 
-**Phase 7 — native backend** *(later)*
+**Phase 7 — native backend**
 - `native/` wrapping wasmtime, run against the shared conformance suite.
+- **Status: done.** `src/native/` (every target except `wasm32`) implements
+  the same API on wasmtime 51, and the crate root re-exports whichever
+  backend the target uses, plus a portable `crosscomponent::wasi`
+  (`WasiCtx`, `WasiView`, `add_to_linker`).
+  - **Shape:** thin wrappers around wasmtime's component API. Store data
+    is wrapped in a `Data<T>`, which holds the backend's own per-store
+    state and implements wasmtime-wasi's `WasiView` (implementing it on the
+    user's `T` would break the orphan rule), so users keep our `WasiView`.
+    Errors map both ways: a host function's `Error` travels through
+    wasmtime and comes back as itself; wasmtime-wasi's exit becomes
+    `Error::Exit`.
+  - **Typed values** use wasmtime's `ComponentType`/`Lower`/`Lift`.
+    `bindgen!` emits wasmtime's derives natively (with WIT names, and
+    `wasmtime_crate` pointing at our re-export, so user crates don't depend
+    on wasmtime) and our impls in the browser. `flags!` now takes each
+    flag's WIT name (`const READ = "read";`), since wasmtime checks names;
+    natively it implements wasmtime's traits by delegating to a hidden type
+    from wasmtime's own `flags!`, so the Rust type and its methods are the
+    same on both backends.
+  - **WASI** is wasmtime-wasi (all of preview 2), configured from the same
+    `WasiCtx` fields; `capturing()` uses an in-memory pipe.
+  - **Linking instances** (`define_instance_exports`): wasmtime has no
+    API to link one instance's exports into another's imports, so each
+    export is forwarded by an async `func_new` host function calling
+    `Func::call_async`.
+  - **Behaviour aligned to wasmtime** in the browser backend: after a trap
+    (including a failed host function or `wasi:cli/exit`) nothing in the
+    store may be entered again. The browser used to allow it; wasmtime
+    poisons the whole store, since a trap can leave shared state (handle
+    tables) inconsistent. Conversely the native wrapper adds the
+    re-entry check wasmtime skips for host → guest calls made from host
+    functions.
+  - **Differences that remain** (natively):
+    - host closures must be `Send + Sync`, async host futures `Send`, and
+      store data `Send` for async calls;
+    - wasmtime runs async host functions only under `call_async`, and a
+      sync `call` can't be made from inside one; imports linked from
+      another instance are async, so call such instances with
+      `call_async`;
+    - resource types defined by one component and imported by another
+      through the linker aren't supported (wasmtime binds an imported
+      resource's destructor to the linker's definition, with no way to
+      forward to the defining guest);
+    - components that re-export their imports are rejected (by wasmtime);
+    - `Borrow<R>` is `Resource<R>` and `BorrowAny` is `ResourceAny`
+      (wasmtime uses one type for both); `ResourceAny::borrow()` is
+      browser-only;
+    - browser-only extras: `Component::from_url`/`plan()`,
+      `Engine::adapter_cache_len`; native-only: `Component::from_file`.
+  - **Tests:** `tests/portable.rs` builds unchanged for both targets and
+    runs natively (`cargo test`, tokio) and in Chrome: WASI hello and exit,
+    host errors, host → guest callbacks, re-entry, flags, async host
+    functions, host-defined resources, instance linking, nested exports,
+    the `bindgen!` greeter, and dynamic values with `func_new`.
 
 ---
 

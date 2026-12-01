@@ -150,7 +150,12 @@ async fn traps_are_errors_with_call_async() {
         matches!(&err, Error::Trap(m) if m.contains("unreachable")),
         "{err}"
     );
-    // The store is still usable after a trap.
+    // After a trap nothing in the store may be entered again (as in
+    // wasmtime); a new store works.
+    let err = ok.call_async(&mut store, ()).await.unwrap_err();
+    assert!(err.to_string().contains("trapped"), "{err}");
+    let (mut store, inst) = net_guest().await;
+    let ok = inst.get_typed_func::<(), (u32,)>(&mut store, "ok").unwrap();
     assert_eq!(ok.call_async(&mut store, ()).await.unwrap(), (7,));
 }
 

@@ -1,30 +1,33 @@
 # crosscomponent
 
-Rust-to-Rust WebAssembly component dynamic linking for the browser, with no
-JavaScript on the call path. Data moves between components with multi-memory
-`memory.copy`, and component-model async is first class. The API is shaped so
-a wasmtime-backed native backend can follow.
+Rust-to-Rust WebAssembly component dynamic linking with one API for two
+backends:
 
-Status: phases 0–6 done, plus wasmtime-style host functions, a dynamic `Val`
-API, and components that re-export their imports (see [docs/DESIGN.md](docs/DESIGN.md) for the
-architecture, roadmap and measurements).
+- **Browser** (`wasm32`): no JavaScript on the call path. Data moves between
+  components with multi-memory `memory.copy` through generated adapters.
+- **Native** (every other target): the same API on wasmtime.
+
+Status: phases 0–7 done, plus wasmtime-style host functions, a dynamic `Val`
+API, and components that re-export their imports (see
+[docs/DESIGN.md](docs/DESIGN.md) for the architecture, roadmap, measurements
+and the remaining differences between backends).
 
 ```rust
 crosscomponent::bindgen!({ path: "wit/greeter.wit", world: "greeter" });
 
 let engine = Engine::new(&Config::default())?;
-let component = Component::from_url(&engine, "/greeter.wasm").await?;
+let component = Component::new(&engine, &bytes)?;
 let mut store = Store::new(&engine, MyState::default());
 let mut linker = Linker::new(&engine);
-crosscomponent::web::wasi::add_to_linker(&mut linker)?;
-Greeter::add_to_linker(&mut linker)?;          // MyState: my_greeter_host::Host
+crosscomponent::wasi::add_to_linker(&mut linker)?;   // MyState: wasi::WasiView
+Greeter::add_to_linker(&mut linker)?;                 // MyState: my_greeter_host::Host
 let instance = linker.instantiate_async(&mut store, &component).await?;
 let greeter = Greeter::new(&mut store, &instance)?;
-println!("{}", greeter.api.call_greet(&mut store, person)?);
+println!("{}", greeter.api.call_greet_async(&mut store, person).await?);
 ```
 
 ```bash
-cargo test                                   # native: ABI, linking rules, adapter codegen (executed via wasmtime)
+cargo test                                   # native backend + conformance tests, ABI and adapter codegen
 cargo build --target wasm32-unknown-unknown  # browser backend
 CHROMEDRIVER=$(which chromedriver) cargo test --release --target wasm32-unknown-unknown --tests
 python tests/guests/build.py                  # rebuild guest fixtures (needs wasm32-wasip2; --big for the timing guest)
