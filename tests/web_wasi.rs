@@ -39,7 +39,7 @@ async fn rust_std_hello_world_runs() {
         .await
         .unwrap();
     let run = instance
-        .get_typed_func::<(), (Result<(), ()>,), _>(&mut store, &run_export(&component))
+        .get_typed_func::<(), (Result<(), ()>,)>(&mut store, &run_export(&component))
         .unwrap();
     let (status,) = run.call(&mut store, ()).unwrap();
     assert_eq!(status, Ok(()));
@@ -93,7 +93,7 @@ async fn bench_instantiate_and_run() {
             .await
             .unwrap();
         let run = inst
-            .get_typed_func::<(), (Result<(), ()>,), _>(&mut store, &name)
+            .get_typed_func::<(), (Result<(), ()>,)>(&mut store, &name)
             .unwrap();
         run.call(&mut store, ()).unwrap().0.unwrap();
     }

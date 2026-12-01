@@ -5,6 +5,7 @@
 //! JS is used only while compiling and instantiating. Calls go through the
 //! host's function table (`table.rs`), so they are wasm → wasm.
 
+mod context;
 pub mod host_abi;
 pub(crate) mod host_func;
 mod linker;
@@ -12,6 +13,7 @@ mod resource;
 pub mod table;
 pub mod typed;
 
+pub use context::{AsContext, AsContextMut, StoreContext, StoreContextMut};
 pub use linker::{Linker, LinkerInstance};
 pub use resource::{Borrow, BorrowAny, Resource, ResourceAny};
 
@@ -463,15 +465,16 @@ impl Instance {
     /// Works for any parameter and result types with [`Lower`] / [`Lift`]
     /// impls. A generated adapter moves values between host memory and the
     /// guest's memory (one `memory.copy` per string or list).
-    pub fn get_typed_func<P, R, T: 'static>(
+    pub fn get_typed_func<P, R>(
         &self,
-        store: &mut Store<T>,
+        mut store: impl AsContextMut,
         name: &str,
     ) -> Result<TypedFunc<P, R>>
     where
         P: ValTypes + Lower,
         R: ValTypes + Lift,
     {
+        let store = store.as_context_mut().0;
         let data = &store.instances[self.id as usize];
         let (_, export) = data.export(name)?;
         check_sig(
@@ -515,6 +518,7 @@ impl Instance {
         let promising = WebAssembly::promising(func.unchecked_ref());
         Ok(TypedFunc {
             table_index,
+            instance: self.id,
             promising,
             _marker: PhantomData,
         })
@@ -523,15 +527,16 @@ impl Instance {
     /// Fast path for scalar-only exports: the guest's core function goes
     /// straight into the host table, with no adapter. One `call_indirect`
     /// per call.
-    pub fn get_direct_func<P, R, T: 'static>(
+    pub fn get_direct_func<P, R>(
         &self,
-        store: &mut Store<T>,
+        mut store: impl AsContextMut,
         name: &str,
     ) -> Result<DirectFunc<P, R>>
     where
         P: ValTypes + typed::DirectCall<R>,
         R: ValTypes,
     {
+        let store = store.as_context_mut().0;
         let data = &store.instances[self.id as usize];
         let (_, export) = data.export(name)?;
         check_sig(
@@ -562,6 +567,7 @@ impl Instance {
             .map_err(|e| js_err("table insert", e))?;
         Ok(DirectFunc {
             table_index,
+            instance: self.id,
             _marker: PhantomData,
         })
     }
@@ -571,15 +577,36 @@ impl Instance {
 /// adapter with the fixed signature `(args_ptr, results_ptr)`.
 pub struct TypedFunc<P, R> {
     table_index: u32,
+    instance: u32,
     /// `WebAssembly.promising(adapter)`, for `call_async`.
     promising: js_sys::Function,
     _marker: PhantomData<fn(P) -> R>,
 }
 
+impl<P, R> Clone for TypedFunc<P, R> {
+    fn clone(&self) -> Self {
+        Self {
+            table_index: self.table_index,
+            instance: self.instance,
+            promising: self.promising.clone(),
+            _marker: PhantomData,
+        }
+    }
+}
+
 impl<P: Lower, R: Lift> TypedFunc<P, R> {
+    /// Call the export synchronously. Works from inside host functions too
+    /// (pass their context), as long as the export's instance isn't already
+    /// on the stack.
+    ///
+    /// A trap, including a host function failing, can't be caught here: it
+    /// unwinds through Rust as a JS exception. Use [`Self::call_async`] to
+    /// get traps and host errors back as `Err`.
     #[inline]
-    pub fn call<T: 'static>(&self, store: &mut Store<T>, params: P) -> Result<R> {
-        let _entered = host_func::enter(&mut store.host);
+    pub fn call(&self, mut store: impl AsContextMut, params: P) -> Result<R> {
+        let store = store.as_context_mut().0;
+        store.host.enter_instance(self.instance)?;
+        let _entered = host_func::enter(store);
         let mut cx = LowerCx::default();
         let mut args = Scratch::new(P::SIZE);
         let mut res = Scratch::new(R::SIZE);
@@ -593,6 +620,7 @@ impl<P: Lower, R: Lift> TypedFunc<P, R> {
                 core::mem::transmute::<usize, extern "C" fn(i32, i32)>(self.table_index as usize);
             f(a as i32, r as i32);
             drop(cx);
+            store.host.leave_instance(self.instance);
             Ok(R::load(r))
         }
     }
@@ -601,11 +629,16 @@ impl<P: Lower, R: Lift> TypedFunc<P, R> {
     /// async host functions (JSPI) while the event loop keeps running.
     ///
     /// Guest traps come back as `Err(Error::Trap)` instead of unwinding
-    /// through Rust. That makes this the safe entry point for untrusted
-    /// guests, at the cost of a JS boundary and a promise per call (use
-    /// [`Self::call`] on hot paths that never suspend).
-    pub async fn call_async<T: 'static>(&self, store: &mut Store<T>, params: P) -> Result<R> {
-        let _entered = host_func::enter(&mut store.host);
+    /// through Rust, and a failed host function's own error (e.g.
+    /// [`Error::Host`], [`Error::Exit`]) is returned as-is. That makes this
+    /// the safe entry point for untrusted guests, at the cost of a JS
+    /// boundary and a promise per call (use [`Self::call`] on hot paths
+    /// that never suspend).
+    pub async fn call_async(&self, mut store: impl AsContextMut, params: P) -> Result<R> {
+        let store = store.as_context_mut().0;
+        store.host.enter_instance(self.instance)?;
+        store.host.trap = None;
+        let _entered = host_func::enter(store);
         let mut cx = LowerCx::default();
         // Heap buffers: they must outlive suspension points.
         let mut args = vec![0u64; (P::SIZE as usize).div_ceil(8).max(1)];
@@ -614,18 +647,20 @@ impl<P: Lower, R: Lift> TypedFunc<P, R> {
         // SAFETY: as in `call`; `params`, `cx` and both buffers live until
         // the promise settles.
         unsafe { params.store(a, &mut cx) };
-        let promise = self
-            .promising
-            .call2(
-                &JsValue::NULL,
-                &JsValue::from(a as u32),
-                &JsValue::from(r as u32),
-            )
-            .map_err(trap_error)?;
-        let settled = JsFuture::from(js_sys::Promise::from(promise)).await;
+        let settled = match self.promising.call2(
+            &JsValue::NULL,
+            &JsValue::from(a as u32),
+            &JsValue::from(r as u32),
+        ) {
+            Ok(promise) => JsFuture::from(js_sys::Promise::from(promise)).await,
+            Err(e) => Err(e),
+        };
         // Other stores may have run while we were suspended.
-        let _again = host_func::enter(&mut store.host);
-        settled.map_err(trap_error)?;
+        let _again = host_func::enter(store);
+        store.host.leave_instance(self.instance);
+        if let Err(e) = settled {
+            return Err(store.host.trap.take().unwrap_or_else(|| trap_error(e)));
+        }
         drop(cx);
         drop(params);
         Ok(unsafe { R::load(r) })
@@ -636,14 +671,29 @@ impl<P: Lower, R: Lift> TypedFunc<P, R> {
 /// [`Instance::get_direct_func`]).
 pub struct DirectFunc<P, R> {
     table_index: u32,
+    instance: u32,
     _marker: PhantomData<fn(P) -> R>,
+}
+
+impl<P, R> Clone for DirectFunc<P, R> {
+    fn clone(&self) -> Self {
+        Self {
+            table_index: self.table_index,
+            instance: self.instance,
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<P: typed::DirectCall<R>, R> DirectFunc<P, R> {
     #[inline]
-    pub fn call<T: 'static>(&self, store: &mut Store<T>, params: P) -> Result<R> {
-        let _entered = host_func::enter(&mut store.host);
+    pub fn call(&self, mut store: impl AsContextMut, params: P) -> Result<R> {
+        let store = store.as_context_mut().0;
+        store.host.enter_instance(self.instance)?;
+        let _entered = host_func::enter(store);
         // SAFETY: get_direct_func checked the types and the direct strategy.
-        Ok(unsafe { params.call(self.table_index) })
+        let r = unsafe { params.call(self.table_index) };
+        store.host.leave_instance(self.instance);
+        Ok(r)
     }
 }

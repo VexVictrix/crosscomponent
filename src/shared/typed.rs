@@ -222,3 +222,182 @@ mod tests {
         );
     }
 }
+
+/// Bit position of `name` in `names` (for [`flags!`](crate::flags)).
+#[doc(hidden)]
+pub const fn flag_index(names: &[&str], name: &str) -> u32 {
+    let mut i = 0;
+    while i < names.len() {
+        let (a, b) = (names[i].as_bytes(), name.as_bytes());
+        if a.len() == b.len() {
+            let mut j = 0;
+            while j < a.len() && a[j] == b[j] {
+                j += 1;
+            }
+            if j == a.len() {
+                return i as u32;
+            }
+        }
+        i += 1;
+    }
+    panic!("unknown flag")
+}
+
+/// Canonical size of a `flags` type with `n` labels (at most 32).
+#[doc(hidden)]
+pub const fn flags_size(n: usize) -> u32 {
+    assert!(n <= 32, "a flags type has at most 32 labels");
+    match n {
+        0 => 0,
+        1..=8 => 1,
+        9..=16 => 2,
+        _ => 4,
+    }
+}
+
+/// Define a Rust type for a WIT `flags` type, usable in host functions and
+/// typed exports. Flags are matched by position, so declare them in the
+/// WIT's order.
+///
+/// ```ignore
+/// crosscomponent::flags! {
+///     /// flags permissions { read, write, exec }
+///     pub struct Permissions { const READ; const WRITE; const EXEC; }
+/// }
+/// let rw = Permissions::READ | Permissions::WRITE;
+/// assert!(rw.contains(Permissions::READ));
+/// ```
+#[macro_export]
+macro_rules! flags {
+    ($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* const $flag:ident;)* }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+        $vis struct $name(u32);
+
+        #[allow(dead_code)]
+        impl $name {
+            const NAMES: &'static [&'static str] = &[$(stringify!($flag)),*];
+            $(
+                $(#[$fm])*
+                pub const $flag: Self =
+                    Self(1 << $crate::shared::typed::flag_index(Self::NAMES, stringify!($flag)));
+            )*
+            /// No flags set.
+            pub const fn empty() -> Self { Self(0) }
+            /// Every flag set.
+            pub const fn all() -> Self {
+                Self(((1u64 << Self::NAMES.len()) - 1) as u32)
+            }
+            /// The flags as bits, the first flag in bit 0.
+            pub const fn bits(self) -> u32 { self.0 }
+            /// Flags from bits; bits past the last flag are ignored.
+            pub const fn from_bits_truncate(bits: u32) -> Self { Self(bits & Self::all().0) }
+            pub const fn is_empty(self) -> bool { self.0 == 0 }
+            pub const fn contains(self, other: Self) -> bool { self.0 & other.0 == other.0 }
+            pub fn insert(&mut self, other: Self) { self.0 |= other.0 }
+            pub fn remove(&mut self, other: Self) { self.0 &= !other.0 }
+            pub fn set(&mut self, other: Self, on: bool) {
+                if on { self.insert(other) } else { self.remove(other) }
+            }
+        }
+
+        impl ::core::ops::BitOr for $name {
+            type Output = Self;
+            fn bitor(self, o: Self) -> Self { Self(self.0 | o.0) }
+        }
+        impl ::core::ops::BitOrAssign for $name {
+            fn bitor_assign(&mut self, o: Self) { self.0 |= o.0 }
+        }
+        impl ::core::ops::BitAnd for $name {
+            type Output = Self;
+            fn bitand(self, o: Self) -> Self { Self(self.0 & o.0) }
+        }
+        impl ::core::ops::BitAndAssign for $name {
+            fn bitand_assign(&mut self, o: Self) { self.0 &= o.0 }
+        }
+        impl ::core::ops::BitXor for $name {
+            type Output = Self;
+            fn bitxor(self, o: Self) -> Self { Self(self.0 ^ o.0) }
+        }
+        impl ::core::ops::Sub for $name {
+            type Output = Self;
+            fn sub(self, o: Self) -> Self { Self(self.0 & !o.0) }
+        }
+        impl ::core::ops::Not for $name {
+            type Output = Self;
+            fn not(self) -> Self { Self(!self.0 & Self::all().0) }
+        }
+        impl ::core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                let set = Self::NAMES
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| self.0 & (1 << i) != 0)
+                    .map(|(_, n)| *n);
+                write!(f, "{}(", stringify!($name))?;
+                for (i, n) in set.enumerate() {
+                    if i > 0 { f.write_str(" | ")?; }
+                    f.write_str(n)?;
+                }
+                f.write_str(")")
+            }
+        }
+
+        impl $crate::shared::typed::ComponentType for $name {
+            fn ty() -> $crate::shared::abi::ValType {
+                $crate::shared::abi::ValType::Flags(Self::NAMES.len() as u32)
+            }
+            const SIZE: u32 = $crate::shared::typed::flags_size(Self::NAMES.len());
+            const ALIGN: u32 = match Self::SIZE { 0 => 1, s => s };
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        unsafe impl $crate::web::runtime::host_abi::Lower for $name {
+            unsafe fn store(&self, dst: *mut u8, _: &mut $crate::web::runtime::host_abi::LowerCx) {
+                let b = self.0.to_le_bytes();
+                let n = <Self as $crate::shared::typed::ComponentType>::SIZE as usize;
+                unsafe { ::core::ptr::copy_nonoverlapping(b.as_ptr(), dst, n) }
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        unsafe impl $crate::web::runtime::host_abi::Lift for $name {
+            unsafe fn load(src: *const u8) -> Self {
+                let mut b = [0u8; 4];
+                let n = <Self as $crate::shared::typed::ComponentType>::SIZE as usize;
+                unsafe { ::core::ptr::copy_nonoverlapping(src, b.as_mut_ptr(), n) };
+                Self::from_bits_truncate(u32::from_le_bytes(b))
+            }
+        }
+    };
+}
+
+#[cfg(test)]
+mod flags_tests {
+    crate::flags! {
+        struct Small { const A; const B; const C; }
+    }
+    crate::flags! {
+        struct Wide {
+            const F0; const F1; const F2; const F3; const F4; const F5; const F6; const F7;
+            const F8; const F9;
+        }
+    }
+
+    #[test]
+    fn flags_layout_and_ops() {
+        use super::ComponentType;
+        use crate::shared::abi::ValType;
+        assert_eq!((Small::SIZE, Small::ALIGN), (1, 1));
+        assert_eq!((Wide::SIZE, Wide::ALIGN), (2, 2));
+        assert_eq!(Small::ty(), ValType::Flags(3));
+        assert_eq!(Small::C.bits(), 4);
+        assert_eq!(Wide::F9.bits(), 512);
+        let ab = Small::A | Small::B;
+        assert!(ab.contains(Small::A) && !ab.contains(Small::C));
+        assert_eq!(!ab, Small::C);
+        assert_eq!(Small::all().bits(), 7);
+        assert_eq!(Small::from_bits_truncate(0xff), Small::all());
+        assert_eq!(format!("{ab:?}"), "Small(A | B)");
+    }
+}

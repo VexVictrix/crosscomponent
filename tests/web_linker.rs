@@ -5,7 +5,7 @@
 //! adapter → Rust, with no JS on either path.
 #![cfg(target_arch = "wasm32")]
 
-use crosscomponent::{Component, Config, Engine, Error, Instance, Linker, Store};
+use crosscomponent::{Component, Config, Engine, Error, Instance, Linker, Store, StoreContextMut};
 use wasm_bindgen_test::*;
 
 wasm_bindgen_test_configure!(run_in_browser);
@@ -161,11 +161,14 @@ async fn linked() -> (Store<Log>, Instance) {
     linker
         .instance("my:host/log@1.0.0")
         .unwrap()
-        .func_wrap("write", |log: &mut Log, (msg,): (String,)| {
-            let n = msg.len() as u32;
-            log.push(msg);
-            (n,)
-        })
+        .func_wrap(
+            "write",
+            |mut cx: StoreContextMut<'_, Log>, (msg,): (String,)| {
+                let n = msg.len() as u32;
+                cx.data_mut().push(msg);
+                Ok((n,))
+            },
+        )
         .unwrap();
 
     let greeter = linker
@@ -184,7 +187,7 @@ async fn linked() -> (Store<Log>, Instance) {
 async fn guest_to_guest_and_guest_to_host() {
     let (mut store, app) = linked().await;
     let run = app
-        .get_typed_func::<(&str,), (String,), _>(&mut store, "run")
+        .get_typed_func::<(&str,), (String,)>(&mut store, "run")
         .unwrap();
 
     // host → app (UTF-8) → greeter (UTF-16, transcoded) → back → host log
@@ -208,7 +211,9 @@ async fn adapters_are_cached_per_engine() {
         linker
             .instance("my:host/log@1.0.0")
             .unwrap()
-            .func_wrap("write", |_: &mut Log, (_m,): (String,)| (0u32,))
+            .func_wrap("write", |_: StoreContextMut<'_, Log>, (_m,): (String,)| {
+                Ok((0u32,))
+            })
             .unwrap();
         let g = linker
             .instantiate_async(&mut store, &greeter_c)
@@ -227,7 +232,7 @@ async fn adapters_are_cached_per_engine() {
 async fn scalar_imports_link_directly() {
     let (mut store, app) = linked().await;
     let sum3 = app
-        .get_direct_func::<(u32, u32, u32), (u32,), _>(&mut store, "sum3")
+        .get_direct_func::<(u32, u32, u32), (u32,)>(&mut store, "sum3")
         .unwrap();
     assert_eq!(sum3.call(&mut store, (1, 2, 39)).unwrap(), (42,));
 }
@@ -253,7 +258,9 @@ async fn semver_incompatible_provider_is_not_used() {
     linker
         .instance("my:host/log@1.0.0")
         .unwrap()
-        .func_wrap("write", |_: &mut Log, (_m,): (String,)| (0u32,))
+        .func_wrap("write", |_: StoreContextMut<'_, Log>, (_m,): (String,)| {
+            Ok((0u32,))
+        })
         .unwrap();
     // A 2.x greeter can't satisfy an import of 1.2.0.
     let v2 = greeter().replace("my:greeter/api@1.2.3", "my:greeter/api@2.0.0");
@@ -278,7 +285,9 @@ async fn host_signature_mismatch_is_reported() {
     linker
         .instance("my:host/log@1.0.0")
         .unwrap()
-        .func_wrap("write", |_: &mut Log, (_m,): (String,)| (0u64,)) // u64, not u32
+        .func_wrap("write", |_: StoreContextMut<'_, Log>, (_m,): (String,)| {
+            Ok((0u64,))
+        }) // u64, not u32
         .unwrap();
     let g = linker
         .instantiate_async(&mut store, &component(&engine, &greeter()))
@@ -297,10 +306,10 @@ async fn host_signature_mismatch_is_reported() {
 async fn bench_guest_to_guest() {
     let (mut store, app) = linked().await;
     let loop_greet = app
-        .get_typed_func::<(&str, u32), (u32,), _>(&mut store, "loop-greet")
+        .get_typed_func::<(&str, u32), (u32,)>(&mut store, "loop-greet")
         .unwrap();
     let loop_add = app
-        .get_direct_func::<(u32,), (u32,), _>(&mut store, "loop-add")
+        .get_direct_func::<(u32,), (u32,)>(&mut store, "loop-add")
         .unwrap();
     let perf = web_sys::window().unwrap().performance().unwrap();
 

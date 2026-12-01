@@ -628,7 +628,8 @@ impl HostSim {
         u32::from_le_bytes(self.read(inst, addr, 4).try_into().unwrap())
     }
 
-    /// `body(store_data, host_memory, args_ptr, results_ptr)`
+    /// `body(store_data, host_memory, args_ptr, results_ptr)`; logging
+    /// `"fail"` makes the dispatcher report failure.
     fn adapter(
         &mut self,
         params: &[V],
@@ -658,6 +659,8 @@ impl HostSim {
                 assert_eq!(id, 7);
                 let (data, log) = host_mem.data_and_store_mut(&mut c);
                 body(log, data, args as usize, res as usize);
+                // A body that logs "fail" simulates a failed host function.
+                i32::from(log.last().is_some_and(|l| l == "fail"))
             },
         );
         let post = Func::wrap(
@@ -892,4 +895,22 @@ fn handles_inside_variants() {
         "none: no transfer"
     );
     assert_eq!(*log.lock().unwrap(), ["transfer 1->2 ty4 h5"]);
+}
+
+#[test]
+fn failed_host_call_traps_before_results() {
+    let mut h = HostSim::new();
+    let f = h.adapter(&[V::U32], &[V::String], |log, _, _, _| {
+        log.push("fail".into());
+    });
+    let retptr = h.put(&[0; 8]);
+    let err = f
+        .call(&mut h.store, &[Val::I32(1), Val::I32(retptr)], &mut [])
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("unreachable"),
+        "expected a trap: {err:?}"
+    );
+    // No post-return: the results were never produced.
+    assert_eq!(h.store.data(), &["fail"]);
 }

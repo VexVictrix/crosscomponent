@@ -9,6 +9,8 @@ interface types {
 
   enum mood { happy, sad, meh }
 
+  flags perms { read, write, exec }
+
   variant shape {
     circle(f64),
     rect(tuple<f64, f64>),
@@ -18,19 +20,22 @@ interface types {
 
 /// Implemented by the host.
 interface host {
-  use types.{person};
+  use types.{person, perms};
   log: func(msg: string);
   lookup: func(name: string) -> result<person, string>;
+  allowed: func(name: string) -> perms;
 }
 
 /// Implemented by the guest.
 interface api {
-  use types.{person, mood, shape};
+  use types.{person, mood, shape, perms};
   greet: func(p: person) -> string;
   classify: func(age: u32) -> mood;
   area: func(s: shape) -> f64;
   oldest: func(people: list<person>) -> option<person>;
   find: func(name: string) -> result<person, string>;
+  /// What the host allows `name`, plus `extra`, minus `exec`.
+  grant: func(name: string, extra: perms) -> perms;
 }
 
 world greeter {

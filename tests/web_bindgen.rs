@@ -9,7 +9,7 @@ wasm_bindgen_test_configure!(run_in_browser);
 
 crosscomponent::bindgen!({ path: "tests/wit/greeter.wit", world: "greeter" });
 
-use my_greeter_types::{Mood, Person, Shape};
+use my_greeter_types::{Mood, Perms, Person, Shape};
 
 struct State {
     wasi: WasiCtx,
@@ -35,6 +35,13 @@ impl my_greeter_host::Host for State {
                 tags: vec!["math".into()],
             }),
             _ => Err(format!("no such person: {name}")),
+        }
+    }
+
+    fn allowed(&mut self, name: String) -> Perms {
+        match name.as_str() {
+            "root" => Perms::all(),
+            _ => Perms::READ,
         }
     }
 }
@@ -141,4 +148,20 @@ async fn bench_bindgen_call() {
     console_log!(
         "bindgen: classify(u32) -> enum {classify:.1} ns | greet(record) -> string, with host log call {greet:.1} ns"
     );
+}
+
+#[wasm_bindgen_test]
+async fn flags_both_ways() {
+    let (mut store, g) = setup().await;
+    let p = g
+        .api
+        .call_grant(&mut store, "ada".into(), Perms::WRITE)
+        .unwrap();
+    assert_eq!(p, Perms::READ | Perms::WRITE);
+    let p = g
+        .api
+        .call_grant(&mut store, "root".into(), Perms::empty())
+        .unwrap();
+    assert_eq!(p, Perms::READ | Perms::WRITE, "{p:?}");
+    assert_eq!(format!("{p:?}"), "Perms(READ | WRITE)");
 }

@@ -3,7 +3,9 @@
 //! drops it. The host can also hold one (`ResourceAny`), lend it, and drop it.
 #![cfg(target_arch = "wasm32")]
 
-use crosscomponent::{BorrowAny, Component, Config, Engine, Instance, Linker, ResourceAny, Store};
+use crosscomponent::{
+    BorrowAny, Component, Config, Engine, Instance, Linker, ResourceAny, Store, StoreContextMut,
+};
 use wasm_bindgen_test::*;
 
 wasm_bindgen_test_configure!(run_in_browser);
@@ -81,10 +83,10 @@ async fn setup() -> (Store<()>, Instance, Instance) {
 async fn consumer_creates_borrows_and_drops() {
     let (mut store, provider, consumer) = setup().await;
     let run = consumer
-        .get_typed_func::<(u32,), (u32,), _>(&mut store, "run")
+        .get_typed_func::<(u32,), (u32,)>(&mut store, "run")
         .unwrap();
     let drops = provider
-        .get_typed_func::<(), (u32,), _>(&mut store, "drops")
+        .get_typed_func::<(), (u32,)>(&mut store, "drops")
         .unwrap();
 
     // make(5): handle moves provider → consumer. get(h) twice: borrows lent
@@ -99,13 +101,13 @@ async fn consumer_creates_borrows_and_drops() {
 async fn host_holds_lends_and_drops_a_resource() {
     let (mut store, provider, consumer) = setup().await;
     let keep = consumer
-        .get_typed_func::<(u32,), (ResourceAny,), _>(&mut store, "keep")
+        .get_typed_func::<(u32,), (ResourceAny,)>(&mut store, "keep")
         .unwrap();
     let get = provider
-        .get_typed_func::<(BorrowAny,), (u32,), _>(&mut store, "get")
+        .get_typed_func::<(BorrowAny,), (u32,)>(&mut store, "get")
         .unwrap();
     let drops = provider
-        .get_typed_func::<(), (u32,), _>(&mut store, "drops")
+        .get_typed_func::<(), (u32,)>(&mut store, "drops")
         .unwrap();
 
     // provider → consumer → host: the handle moves twice.
@@ -121,13 +123,13 @@ async fn host_holds_lends_and_drops_a_resource() {
 async fn bench_resource_calls() {
     let (mut store, provider, consumer) = setup().await;
     let run = consumer
-        .get_typed_func::<(u32,), (u32,), _>(&mut store, "run")
+        .get_typed_func::<(u32,), (u32,)>(&mut store, "run")
         .unwrap();
     let keep = consumer
-        .get_typed_func::<(u32,), (ResourceAny,), _>(&mut store, "keep")
+        .get_typed_func::<(u32,), (ResourceAny,)>(&mut store, "keep")
         .unwrap();
     let get = provider
-        .get_typed_func::<(BorrowAny,), (u32,), _>(&mut store, "get")
+        .get_typed_func::<(BorrowAny,), (u32,)>(&mut store, "get")
         .unwrap();
     let perf = web_sys::window().unwrap().performance().unwrap();
 
@@ -221,30 +223,39 @@ async fn guest_uses_host_defined_resource() {
             f.log.push(format!("dtor {name}#{rep}"));
         })
         .unwrap()
-        .func_wrap("open", |f: &mut Files, (name,): (String,)| {
-            let size = name.len() as u32 * 10;
-            f.open.push(Some((name, size)));
-            (Resource::<File>::new_own(f.open.len() as u32 - 1),)
-        })
-        .unwrap()
         .func_wrap(
-            "[method]file.size",
-            |f: &mut Files, (file,): (Borrow<File>,)| {
-                (f.open[file.rep() as usize].as_ref().unwrap().1,)
+            "open",
+            |mut cx: StoreContextMut<'_, Files>, (name,): (String,)| {
+                let f = cx.data_mut();
+                let size = name.len() as u32 * 10;
+                f.open.push(Some((name, size)));
+                Ok((Resource::<File>::new_own(f.open.len() as u32 - 1),))
             },
         )
         .unwrap()
-        .func_wrap("close", |f: &mut Files, (file,): (Resource<File>,)| {
-            // Ownership came back to the host: free it ourselves.
-            let (name, _) = f.open[file.rep() as usize].take().unwrap();
-            f.log.push(format!("close {name}#{}", file.rep()));
-        })
+        .func_wrap(
+            "[method]file.size",
+            |cx: StoreContextMut<'_, Files>, (file,): (Borrow<File>,)| {
+                Ok((cx.data().open[file.rep() as usize].as_ref().unwrap().1,))
+            },
+        )
+        .unwrap()
+        .func_wrap(
+            "close",
+            |mut cx: StoreContextMut<'_, Files>, (file,): (Resource<File>,)| {
+                // Ownership came back to the host: free it ourselves.
+                let f = cx.data_mut();
+                let (name, _) = f.open[file.rep() as usize].take().unwrap();
+                f.log.push(format!("close {name}#{}", file.rep()));
+                Ok(())
+            },
+        )
         .unwrap();
 
     let c = Component::new(&engine, &wat::parse_str(FILE_USER).unwrap()).unwrap();
     let inst = linker.instantiate_async(&mut store, &c).await.unwrap();
     let run = inst
-        .get_typed_func::<(&str,), (u32,), _>(&mut store, "run")
+        .get_typed_func::<(&str,), (u32,)>(&mut store, "run")
         .unwrap();
     assert_eq!(run.call(&mut store, ("notes",)).unwrap(), (100,));
     assert_eq!(store.data().log, ["close notes#0", "dtor notes#1"]);

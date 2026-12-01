@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 
 use super::host_abi::{Lift, Lower, LowerCx};
 use super::host_func::{self, HOST_TABLE};
-use super::{ANY_RESOURCE, Store};
+use super::{ANY_RESOURCE, AsContextMut};
 use crate::shared::abi::ValType;
 use crate::shared::typed::ComponentType;
 
@@ -34,8 +34,9 @@ impl ResourceAny {
     }
 
     /// Drop the resource, running its destructor if it has one.
-    pub fn resource_drop<T: 'static>(self, store: &mut Store<T>) {
-        let _entered = host_func::enter(&mut store.host);
+    pub fn resource_drop(self, mut store: impl AsContextMut) {
+        let store = store.as_context_mut().0;
+        let _entered = host_func::enter(store);
         host_func::drop_host_handle(self.handle);
     }
 }

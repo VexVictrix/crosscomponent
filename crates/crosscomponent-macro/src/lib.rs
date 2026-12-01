@@ -16,7 +16,7 @@
 //! - a world struct (`Greeter`) with `new(store, instance)` and a combined
 //!   `add_to_linker`.
 //!
-//! Not supported yet: resources, flags, futures/streams, async functions.
+//! Not supported yet: resources, futures/streams, async functions.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -404,6 +404,22 @@ impl Gen<'_> {
                     }
                 }
             }
+            TypeDefKind::Flags(f) => {
+                if f.flags.len() > 32 {
+                    return Err(format!("flags `{name}`: at most 32 flags are allowed"));
+                }
+                let consts: Vec<Ident> = f
+                    .flags
+                    .iter()
+                    .map(|fl| format_ident!("{}", fl.name.replace('-', "_").to_uppercase()))
+                    .collect();
+                let docs: Vec<String> = f.flags.iter().map(|fl| format!("`{}`", fl.name)).collect();
+                quote! {
+                    #rt::flags! {
+                        pub struct #name { #(#[doc = #docs] const #consts;)* }
+                    }
+                }
+            }
             other => return Err(format!("type `{name}`: {other:?} is not supported yet")),
         };
         self.mods.entry(m).or_default().push(item);
@@ -455,7 +471,13 @@ impl Gen<'_> {
                 None => quote!(host.#fname(#(#names),*)),
             };
             wraps.push(quote! {
-                inst.func_wrap(#wit_name, |host: &mut T, (#(#names,)*): (#(#tys,)*)| #body)?;
+                inst.func_wrap(
+                    #wit_name,
+                    |mut cx: #rt::StoreContextMut<'_, T>, (#(#names,)*): (#(#tys,)*)| {
+                        let host = cx.data_mut();
+                        Ok(#body)
+                    },
+                )?;
             });
         }
         let instance = match namespace {
@@ -506,12 +528,12 @@ impl Gen<'_> {
                 None => f.name.clone(),
             };
             fields.push(quote!(#field: #rt::TypedFunc<(#(#tys,)*), #rtup>));
-            inits.push(quote!(#field: instance.get_typed_func::<(#(#tys,)*), #rtup, T>(store, #export_name)?));
+            inits.push(quote!(#field: instance.get_typed_func::<(#(#tys,)*), #rtup>(&mut store, #export_name)?));
             calls.push(quote! {
-                pub fn #call<T: 'static>(&self, store: &mut #rt::Store<T>, #(#names: #tys),*) -> #rt::Result<#ret> {
+                pub fn #call(&self, store: impl #rt::AsContextMut, #(#names: #tys),*) -> #rt::Result<#ret> {
                     self.#field.call(store, (#(#names,)*))#unwrap
                 }
-                pub async fn #call_async<T: 'static>(&self, store: &mut #rt::Store<T>, #(#names: #tys),*) -> #rt::Result<#ret> {
+                pub async fn #call_async(&self, store: impl #rt::AsContextMut, #(#names: #tys),*) -> #rt::Result<#ret> {
                     self.#field.call_async(store, (#(#names,)*)).await #unwrap
                 }
             });
@@ -519,7 +541,8 @@ impl Gen<'_> {
         Ok(quote! {
             pub struct #struct_name { #(#fields,)* }
             impl #struct_name {
-                pub fn new<T: 'static>(store: &mut #rt::Store<T>, instance: &#rt::Instance) -> #rt::Result<Self> {
+                #[allow(unused_mut)]
+                pub fn new(mut store: impl #rt::AsContextMut, instance: &#rt::Instance) -> #rt::Result<Self> {
                     Ok(Self { #(#inits,)* })
                 }
                 #(#calls)*
@@ -580,7 +603,7 @@ impl Gen<'_> {
                     let mi = format_ident!("{}", m);
                     let field = snake(iface.name.as_deref().unwrap_or("exports"));
                     export_fields.push(quote!(pub #field: #mi::Exports));
-                    export_inits.push(quote!(#field: #mi::Exports::new(store, instance)?));
+                    export_inits.push(quote!(#field: #mi::Exports::new(&mut store, instance)?));
                 }
                 WorldItem::Function(f) => root_exports.push(f),
                 WorldItem::Type { .. } => {}
@@ -601,7 +624,7 @@ impl Gen<'_> {
             let sn = format_ident!("{}RootExports", world_name);
             root_items.push(self.exports(&root_exports, None, None, &sn)?);
             export_fields.push(quote!(pub root: #sn));
-            export_inits.push(quote!(root: #sn::new(store, instance)?));
+            export_inits.push(quote!(root: #sn::new(&mut store, instance)?));
         }
         let bounds = if host_bounds.is_empty() {
             quote!('static)
@@ -617,7 +640,8 @@ impl Gen<'_> {
             impl #world_name {
                 /// Look up this world's exports on an instance.
                 #[allow(unused_variables)]
-                pub fn new<T: 'static>(store: &mut #rt::Store<T>, instance: &#rt::Instance) -> #rt::Result<Self> {
+                #[allow(unused_mut)]
+                pub fn new(mut store: impl #rt::AsContextMut, instance: &#rt::Instance) -> #rt::Result<Self> {
                     Ok(Self { #(#export_inits,)* })
                 }
 

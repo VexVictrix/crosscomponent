@@ -5,7 +5,7 @@ JavaScript on the call path. Data moves between components with multi-memory
 `memory.copy`, and component-model async is first class. The API is shaped so
 a wasmtime-backed native backend can follow.
 
-Status: phases 0–6 done (see [docs/DESIGN.md](docs/DESIGN.md) for the
+Status: phases 0–6 done, plus wasmtime-style host functions (see [docs/DESIGN.md](docs/DESIGN.md) for the
 architecture, roadmap and measurements).
 
 ```rust

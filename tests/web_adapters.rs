@@ -62,7 +62,7 @@ fn sum(s: &str) -> u32 {
 async fn strings_in_and_out() {
     let (mut store, inst) = setup().await;
     let concat = inst
-        .get_typed_func::<(&str, &str), (String,), _>(&mut store, "concat")
+        .get_typed_func::<(&str, &str), (String,)>(&mut store, "concat")
         .unwrap();
     let (s,) = concat.call(&mut store, ("cross", "component")).unwrap();
     assert_eq!(s, "crosscomponent");
@@ -76,7 +76,7 @@ async fn strings_in_and_out() {
 async fn list_of_strings_param() {
     let (mut store, inst) = setup().await;
     let f = inst
-        .get_typed_func::<(Vec<String>,), (u32,), _>(&mut store, "list-sum")
+        .get_typed_func::<(Vec<String>,), (u32,)>(&mut store, "list-sum")
         .unwrap();
     let words: Vec<String> = ["alpha", "", "gamma", "δ"].map(String::from).to_vec();
     let expected = words.iter().map(|w| sum(w)).sum();
@@ -87,7 +87,7 @@ async fn list_of_strings_param() {
 async fn option_and_result_params() {
     let (mut store, inst) = setup().await;
     let f = inst
-        .get_typed_func::<(Option<&str>, Result<u64, &str>), (u32,), _>(&mut store, "pick")
+        .get_typed_func::<(Option<&str>, Result<u64, &str>), (u32,)>(&mut store, "pick")
         .unwrap();
     assert_eq!(
         f.call(&mut store, (Some("hi"), Err("xyz"))).unwrap(),
@@ -100,7 +100,7 @@ async fn option_and_result_params() {
 async fn list_of_strings_result() {
     let (mut store, inst) = setup().await;
     let f = inst
-        .get_typed_func::<(u32,), (Vec<String>,), _>(&mut store, "make-list")
+        .get_typed_func::<(u32,), (Vec<String>,)>(&mut store, "make-list")
         .unwrap();
     let (v,) = f.call(&mut store, (4,)).unwrap();
     assert_eq!(v, vec!["a", "bb", "ccc", "dddd"]);
@@ -112,11 +112,11 @@ async fn list_of_strings_result() {
 async fn type_mismatch_is_an_error() {
     let (mut store, inst) = setup().await;
     assert!(
-        inst.get_typed_func::<(String,), (String,), _>(&mut store, "concat")
+        inst.get_typed_func::<(String,), (String,)>(&mut store, "concat")
             .is_err()
     );
     assert!(
-        inst.get_direct_func::<(u32,), (u32,), _>(&mut store, "make-list")
+        inst.get_direct_func::<(u32,), (u32,)>(&mut store, "make-list")
             .is_err()
     );
 }
@@ -130,7 +130,7 @@ async fn bench_strings() {
         .map(|(len, iters)| ("x".repeat(len), iters))
         .collect();
     let concat = inst
-        .get_typed_func::<(&str, &str), (String,), _>(&mut store, "concat")
+        .get_typed_func::<(&str, &str), (String,)>(&mut store, "concat")
         .unwrap();
     let perf = web_sys::window().unwrap().performance().unwrap();
     for (a, iters) in &cases {
@@ -153,7 +153,7 @@ async fn bench_strings() {
 async fn utf16_guest_from_utf8_host() {
     let (mut store, inst) = setup().await;
     let echo = inst
-        .get_typed_func::<(&str,), (String,), _>(&mut store, "echo16")
+        .get_typed_func::<(&str,), (String,)>(&mut store, "echo16")
         .unwrap();
     for s in [
         "",
@@ -174,10 +174,10 @@ async fn bench_utf8_vs_utf16_echo() {
         .map(|n| "aé🌍".repeat(n / 7 + 1))
         .to_vec();
     let e8 = inst
-        .get_typed_func::<(&str,), (String,), _>(&mut store, "echo8")
+        .get_typed_func::<(&str,), (String,)>(&mut store, "echo8")
         .unwrap();
     let e16 = inst
-        .get_typed_func::<(&str,), (String,), _>(&mut store, "echo16")
+        .get_typed_func::<(&str,), (String,)>(&mut store, "echo16")
         .unwrap();
     let perf = web_sys::window().unwrap().performance().unwrap();
     for s in &inputs {

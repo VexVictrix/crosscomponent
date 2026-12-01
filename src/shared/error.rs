@@ -18,6 +18,24 @@ pub enum Error {
     Trap(String),
     /// Functionality planned but not built yet.
     Unimplemented(&'static str),
+    /// A host function failed. The guest that called it trapped, and the
+    /// call that entered the guest returns this error.
+    Host(Box<dyn std::error::Error + Send + Sync>),
+    /// The guest called `wasi:cli/exit` with this status (0 = success).
+    Exit(i32),
+}
+
+impl Error {
+    /// A host error with a message, for returning from host functions.
+    pub fn msg(msg: impl fmt::Display) -> Self {
+        Error::Host(msg.to_string().into())
+    }
+
+    /// A host error wrapping `e` (recover it with
+    /// `if let Error::Host(e) = err { e.downcast::<E>() }`).
+    pub fn host(e: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Error::Host(Box::new(e))
+    }
 }
 
 impl fmt::Display for Error {
@@ -34,6 +52,8 @@ impl fmt::Display for Error {
             }
             Error::Trap(m) => write!(f, "wasm trap: {m}"),
             Error::Unimplemented(what) => write!(f, "not implemented yet: {what}"),
+            Error::Host(e) => write!(f, "host function failed: {e}"),
+            Error::Exit(code) => write!(f, "guest exited with status {code}"),
         }
     }
 }

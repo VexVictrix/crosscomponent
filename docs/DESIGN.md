@@ -167,9 +167,12 @@ correct (`web::compile::fact::LinkStrategy`):
    Records and variants are copied field by field from the canonical-ABI
    layout. Contiguous byte-like lists (`list<u8>`, `list<f32>`, and any
    list whose elements are pure scalars with no padding) are copied with one
-   `memory.copy` for the whole list. The adapter also enforces component-model
-   invariants (the `may_leave` / `may_enter` re-entrancy flags as wasm globals,
-   UTF-8 validation optional behind a flag) without leaving wasm.
+   `memory.copy` for the whole list. Re-entrancy (`may_enter`) is checked
+   by the runtime: an instance is marked while the host has entered it and
+   while it's calling a host function, and entering a marked instance is an
+   error (see "Host functions" under phase 6). Guest → guest calls aren't
+   tracked: a component can't import from itself, so they can't loop back
+   without going through the host.
 
    **Transcoding.** UTF-8 ↔ UTF-16 conversion is emitted inline in the
    adapter as plain wasm loops, with no host call and no JS:
@@ -231,12 +234,18 @@ let engine = Engine::new(&Config::default())?;
 let mut store = Store::new(&engine, MyState::default());
 let mut linker = Linker::new(&engine);
 
-crosscomponent::web::wasi::add_stubs_to_linker(&mut linker)?;
-linker.root().func_wrap("my:app/log", "write", |cx, (msg,): (String,)| { ... })?;
+crosscomponent::web::wasi::add_to_linker(&mut linker)?;
+linker.instance("my:app/log@1.0.0")?.func_wrap(
+    "write",
+    |mut cx: StoreContextMut<'_, MyState>, (msg,): (String,)| {
+        cx.data_mut().log.push(msg);
+        Ok(())
+    },
+)?;
 
 let math = Component::from_url(&engine, "/math.wasm").await?;
 let math_inst = linker.instantiate_async(&mut store, &math).await?;
-linker.define_instance_exports(&math_inst)?;          // math's exports can now satisfy imports
+linker.define_instance_exports(&store, &math_inst)?;  // math's exports can now satisfy imports
 
 let app = Component::from_url(&engine, "/app.wasm").await?;   // imports my:math/ops@1.2.0
 let app_inst = linker.instantiate_async(&mut store, &app).await?;
@@ -545,9 +554,10 @@ Chrome and Firefox.
   through JSPI, `call_async`.
 - **Status: done.**
   - **Async host functions:**
-    `linker.instance(..)?.func_wrap_async(name, |data, params| async { .. })`.
-    The closure runs synchronously with `&mut T` and returns a `'static`
-    future.
+    `linker.instance(..)?.func_wrap_async(name, |cx, params| Box::new(async { .. }))`.
+    The future may hold the store context across `.await`s (changed in the
+    host-function work under phase 6; it first got only `&mut T` before
+    returning a `'static` future).
     - The adapter mode `CalleeAbi::HostAsync` calls a JSPI `Suspending`
       import, one per thread, created from a wasm-bindgen closure.
     - That import starts the future and returns a promise resolving to a
@@ -586,7 +596,8 @@ Chrome and Firefox.
 
     It's tested against a real wit-bindgen 0.63 guest
     (`tests/guests/greeter`), an independent canonical-ABI implementation.
-    Not supported yet: resources, flags, async functions.
+    Not supported yet: resources, async functions. (`flags` was added with
+    the host-function work below.)
   - **Precompiled plans were built, then removed.** A serialised `LinkPlan`
     let the browser build drop `wasmtime-environ` (~814 KB gzipped with it,
     ~121 KB without), but decomposing the 103 KB hello component in the
@@ -628,6 +639,42 @@ Chrome and Firefox.
       for much larger guests (e.g. interpreters packaged as components)
       and slower devices. Native Cranelift compiles are much slower, so
       caching should be worth more there.
+
+**Phase 6, continued — host functions**
+- **Status: done.** The host-function API now matches wasmtime's:
+  - **Store contexts.** Host functions get a `StoreContextMut<'_, T>` and
+    return `Result<R>`. Every API that takes a store
+    (`get_typed_func`, `call`, `call_async`, `instantiate_async`,
+    `resource_drop`, generated bindings) accepts `impl AsContextMut`, so a
+    host function can call guest exports by passing its context. The
+    `extern "C"` dispatch thunks now point at the `Store` itself rather
+    than its host state, which is what makes the context available.
+  - **Errors trap the guest.** A host function's `Err` is kept in the
+    store and the dispatcher returns status 1; the adapter checks the
+    status right after the call and executes `unreachable`. No Rust frames
+    are on the stack when the trap unwinds, so nothing leaks.
+    `call_async` returns the host's own error (`Error::Host`, or
+    `Error::Exit(code)` from `wasi:cli/exit`, which used to panic). Async
+    host functions report status through `cc_reenter`. A sync `call` still
+    can't catch traps.
+  - **Re-entry checks.** Each instance has an on-stack flag, set while the
+    host has entered it and while it's calling a host function (host
+    functions are registered per importing instance, so the dispatcher
+    knows the caller). Calling into a flagged instance returns
+    `Error::Trap`. Cost: ~4 ns per host → guest call (typed no-op call
+    ~23 → ~27 ns, direct call ~10 → ~13 ns, measured at 200k iterations;
+    shorter loops mostly time V8's baseline-compiled code).
+  - **`flags`.** `crosscomponent::flags! { pub struct P { const A; .. } }`
+    defines a bitflags-style type with `ComponentType` / `Lower` / `Lift`
+    (up to 32 flags, 1/2/4-byte layouts). `bindgen!` generates these for
+    WIT `flags`.
+  - Tests: `tests/web_host_funcs.rs` (host errors, host → other guest
+    calls from sync and async host functions, re-entry, async functions
+    that use the store after awaiting, flags of 3 and 10 labels,
+    `wasi:cli/exit`), a `grant` function with flags both ways in the
+    bindgen greeter, and a native adapter test that a failed host call
+    traps before post-return.
+  - Not changed: resource destructors still get `&mut T` and can't fail.
 
 **Phase 7 — native backend** *(later)*
 - `native/` wrapping wasmtime, run against the shared conformance suite.

@@ -46,16 +46,19 @@ pub enum CalleeAbi {
     /// A guest's lifted core function (canonical *lifted* signature).
     Lifted,
     /// A Rust host function, reached through the host dispatcher
-    /// `CalleeFunc: (func_id, args_ptr, results_ptr) -> ()`, with
+    /// `CalleeFunc: (func_id, args_ptr, results_ptr) -> status`, with
     /// `CalleePostReturn: (func_id) -> ()` once the results have been copied.
     /// Args and results are canonical-layout tuples in host memory
     /// (memory 1), allocated with `CalleeRealloc` (the host allocator).
+    /// A non-zero status means the host function failed: the adapter traps
+    /// (the runtime keeps the host's error to report).
     Host { func_id: u32 },
     /// An *async* Rust host function, reached through a JSPI `Suspending`
     /// import `CalleeFunc: (func_id, args_ptr, results_ptr) -> token`. The
     /// guest's stack suspends until the host future completes. On resumption
-    /// the adapter calls `Reenter(token)` to make that store current again
-    /// before touching any host state.
+    /// the adapter calls `Reenter(token) -> status` to make that store
+    /// current again before touching any host state, and traps if the status
+    /// is non-zero.
     HostAsync { func_id: u32 },
 }
 
@@ -94,7 +97,8 @@ pub enum AdapterImport {
     /// `() -> ()`: open / close a call scope that tracks lent borrows.
     CallEnter,
     CallExit,
-    /// `(token) -> ()`: after an async host call resumes, restore its store.
+    /// `(token) -> status`: after an async host call resumes, restore its
+    /// store; non-zero if the host function failed.
     Reenter,
 }
 
@@ -1197,7 +1201,7 @@ pub fn generate(spec: &AdapterSpec) -> Result<AdapterModule> {
                 EntityType::Function(ty(vec![CoreType::I32; 3], vec![CoreType::I32]))
             }
             AdapterImport::CalleeFunc if host_callee => {
-                EntityType::Function(ty(vec![CoreType::I32; 3], vec![]))
+                EntityType::Function(ty(vec![CoreType::I32; 3], vec![CoreType::I32]))
             }
             AdapterImport::CalleeFunc => {
                 EntityType::Function(ty(callee_sig.params.clone(), callee_sig.results.clone()))
@@ -1214,7 +1218,9 @@ pub fn generate(spec: &AdapterSpec) -> Result<AdapterModule> {
             AdapterImport::ResourceTransfer | AdapterImport::ResourceBorrow => {
                 EntityType::Function(ty(vec![CoreType::I32; 4], vec![CoreType::I32]))
             }
-            AdapterImport::Reenter => EntityType::Function(ty(vec![CoreType::I32], vec![])),
+            AdapterImport::Reenter => {
+                EntityType::Function(ty(vec![CoreType::I32], vec![CoreType::I32]))
+            }
             AdapterImport::CallEnter | AdapterImport::CallExit => {
                 EntityType::Function(ty(vec![], vec![]))
             }
@@ -1475,6 +1481,10 @@ fn host_callee_body(
         // The suspending dispatcher returned a token for this call's store.
         g.e(I::Call(reenter));
     }
+    // A failed host function: trap before touching its (unwritten) results.
+    g.e(I::If(wasm_encoder::BlockType::Empty));
+    g.e(I::Unreachable);
+    g.e(I::End);
 
     if lower_sig.results_indirect {
         let retptr = lower_sig.params.len() as u32 - 1;

@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crosscomponent::web::wasi::{self, WasiCtx};
-use crosscomponent::{Component, Config, Engine, Error, Linker, Store};
+use crosscomponent::{Component, Config, Engine, Error, Linker, Store, StoreContextMut};
 use wasm_bindgen_test::*;
 
 wasm_bindgen_test_configure!(run_in_browser);
@@ -90,15 +90,22 @@ async fn net_guest() -> (Store<Net>, crosscomponent::Instance) {
     linker
         .instance("my:host/net@1.0.0")
         .unwrap()
-        .func_wrap_async("fetch-len", |net: &mut Net, (url,): (String,)| {
-            net.fetches += 1;
-            async move {
-                sleep_ms(20).await; // stands in for real I/O
-                (url.len() as u32 * 10,)
-            }
-        })
+        .func_wrap_async(
+            "fetch-len",
+            |mut cx: StoreContextMut<'_, Net>, (url,): (String,)| {
+                Box::new(async move {
+                    sleep_ms(20).await; // stands in for real I/O
+                    // The store is still usable after the await.
+                    cx.data_mut().fetches += 1;
+                    Ok((url.len() as u32 * 10,))
+                })
+            },
+        )
         .unwrap()
-        .func_wrap("note", |net: &mut Net, (n,): (u32,)| net.notes.push(n))
+        .func_wrap("note", |mut cx: StoreContextMut<'_, Net>, (n,): (u32,)| {
+            cx.data_mut().notes.push(n);
+            Ok(())
+        })
         .unwrap();
     let c = Component::new(&engine, &wat::parse_str(GUEST).unwrap()).unwrap();
     let inst = linker.instantiate_async(&mut store, &c).await.unwrap();
@@ -109,7 +116,7 @@ async fn net_guest() -> (Store<Net>, crosscomponent::Instance) {
 async fn guest_suspends_on_async_host_function() {
     let (mut store, inst) = net_guest().await;
     let run = inst
-        .get_typed_func::<(&str,), (u32,), _>(&mut store, "run")
+        .get_typed_func::<(&str,), (u32,)>(&mut store, "run")
         .unwrap();
     let ticks = ticker();
     let t0 = now();
@@ -135,11 +142,9 @@ async fn guest_suspends_on_async_host_function() {
 async fn traps_are_errors_with_call_async() {
     let (mut store, inst) = net_guest().await;
     let boom = inst
-        .get_typed_func::<(), (u32,), _>(&mut store, "boom")
+        .get_typed_func::<(), (u32,)>(&mut store, "boom")
         .unwrap();
-    let ok = inst
-        .get_typed_func::<(), (u32,), _>(&mut store, "ok")
-        .unwrap();
+    let ok = inst.get_typed_func::<(), (u32,)>(&mut store, "ok").unwrap();
     let err = boom.call_async(&mut store, ()).await.unwrap_err();
     assert!(
         matches!(&err, Error::Trap(m) if m.contains("unreachable")),
@@ -154,10 +159,10 @@ async fn two_stores_suspended_at_once() {
     let (mut s1, i1) = net_guest().await;
     let (mut s2, i2) = net_guest().await;
     let r1 = i1
-        .get_typed_func::<(&str,), (u32,), _>(&mut s1, "run")
+        .get_typed_func::<(&str,), (u32,)>(&mut s1, "run")
         .unwrap();
     let r2 = i2
-        .get_typed_func::<(&str,), (u32,), _>(&mut s2, "run")
+        .get_typed_func::<(&str,), (u32,)>(&mut s2, "run")
         .unwrap();
     // Interleaved suspensions: each resume must find its own store.
     let (a, b) = futures_join(
@@ -221,7 +226,7 @@ async fn rust_thread_sleep_suspends_instead_of_freezing() {
         .map(|e| format!("{}#run", e.interface.as_deref().unwrap()))
         .unwrap();
     let run = inst
-        .get_typed_func::<(), (Result<(), ()>,), _>(&mut store, &name)
+        .get_typed_func::<(), (Result<(), ()>,)>(&mut store, &name)
         .unwrap();
 
     let ticks = ticker();
@@ -242,10 +247,9 @@ async fn rust_thread_sleep_suspends_instead_of_freezing() {
 #[wasm_bindgen_test]
 async fn bench_call_async_overhead() {
     let (mut store, inst) = net_guest().await;
-    let ok = inst
-        .get_typed_func::<(), (u32,), _>(&mut store, "ok")
-        .unwrap();
-    let n = 20_000;
+    let ok = inst.get_typed_func::<(), (u32,)>(&mut store, "ok").unwrap();
+    // Enough iterations for V8 to optimize the loop (fewer measure baseline code).
+    let n = 200_000;
     let t0 = now();
     for _ in 0..n {
         ok.call(&mut store, ()).unwrap();

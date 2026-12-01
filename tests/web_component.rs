@@ -44,19 +44,19 @@ async fn calls_root_and_interface_exports() {
     let (mut store, inst) = setup().await;
 
     let add = inst
-        .get_typed_func::<(u32, u32), (u32,), _>(&mut store, "add")
+        .get_typed_func::<(u32, u32), (u32,)>(&mut store, "add")
         .unwrap();
     assert_eq!(add.call_async(&mut store, (40, 2)).await.unwrap(), (42,));
     // u32 wraps the same as the guest's i32.add
     assert_eq!(add.call(&mut store, (u32::MAX, 2)).unwrap(), (1,));
 
     let mul = inst
-        .get_typed_func::<(f64, f64), (f64,), _>(&mut store, "my:math/ops@1.0.0#mul")
+        .get_typed_func::<(f64, f64), (f64,)>(&mut store, "my:math/ops@1.0.0#mul")
         .unwrap();
     assert_eq!(mul.call(&mut store, (1.5, 4.0)).unwrap(), (6.0,));
 
     let even = inst
-        .get_typed_func::<(u64,), (bool,), _>(&mut store, "my:math/ops@1.0.0#is-even")
+        .get_typed_func::<(u64,), (bool,)>(&mut store, "my:math/ops@1.0.0#is-even")
         .unwrap();
     assert_eq!(even.call(&mut store, (10,)).unwrap(), (true,));
     assert_eq!(even.call(&mut store, (7,)).unwrap(), (false,));
@@ -66,11 +66,11 @@ async fn calls_root_and_interface_exports() {
 async fn rejects_wrong_types_and_names() {
     let (mut store, inst) = setup().await;
     assert!(matches!(
-        inst.get_typed_func::<(i32, i32), (i32,), _>(&mut store, "add"),
+        inst.get_typed_func::<(i32, i32), (i32,)>(&mut store, "add"),
         Err(Error::TypeMismatch { .. })
     ));
     assert!(matches!(
-        inst.get_typed_func::<(), (), _>(&mut store, "nope"),
+        inst.get_typed_func::<(), ()>(&mut store, "nope"),
         Err(Error::UnresolvedImport { .. })
     ));
 }
@@ -79,10 +79,10 @@ async fn rejects_wrong_types_and_names() {
 async fn bench_scalar_call() {
     let (mut store, inst) = setup().await;
     let direct = inst
-        .get_direct_func::<(u32, u32), (u32,), _>(&mut store, "add")
+        .get_direct_func::<(u32, u32), (u32,)>(&mut store, "add")
         .unwrap();
     let typed = inst
-        .get_typed_func::<(u32, u32), (u32,), _>(&mut store, "add")
+        .get_typed_func::<(u32, u32), (u32,)>(&mut store, "add")
         .unwrap();
     let perf = web_sys::window().unwrap().performance().unwrap();
     let iters = 5_000_000u32;

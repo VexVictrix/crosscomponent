@@ -1,10 +1,10 @@
 //! The browser WASI p2 host.
 
 use crate::shared::abi::ValType;
-use crate::shared::error::Result;
+use crate::shared::error::{Error, Result};
 use crate::shared::typed::ComponentType;
 use crate::web::runtime::host_abi::{Lower, LowerCx};
-use crate::web::runtime::{ANY_RESOURCE_TYPE, Borrow, Linker, Resource};
+use crate::web::runtime::{ANY_RESOURCE_TYPE, Borrow, Linker, Resource, StoreContextMut};
 
 use super::iface;
 
@@ -195,37 +195,54 @@ pub fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> Result<()> {
 
     linker
         .instance(&iface("cli/environment"))?
-        .func_wrap("get-environment", |t: &mut T, (): ()| {
+        .func_wrap_data("get-environment", |t: &mut T, (): ()| {
             (t.wasi().env.clone(),)
         })?
-        .func_wrap(
+        .func_wrap_data(
             "get-arguments",
             |t: &mut T, (): ()| (t.wasi().args.clone(),),
         )?
-        .func_wrap("initial-cwd", |t: &mut T, (): ()| (t.wasi().cwd.clone(),))?;
+        .func_wrap_data("initial-cwd", |t: &mut T, (): ()| (t.wasi().cwd.clone(),))?;
 
-    linker.instance(&iface("cli/exit"))?.func_wrap(
-        "exit",
-        |t: &mut T, (status,): (std::result::Result<(), ()>,)| -> () {
-            t.wasi().flush(STDOUT);
-            t.wasi().flush(STDERR);
-            panic!("guest called wasi:cli/exit with {status:?}");
-        },
-    )?;
+    // `exit` unwinds the guest with `Error::Exit`, which `call_async`
+    // returns.
+    linker
+        .instance(&iface("cli/exit"))?
+        .func_wrap(
+            "exit",
+            |mut cx: StoreContextMut<'_, T>,
+             (status,): (std::result::Result<(), ()>,)|
+             -> Result<()> {
+                let t = cx.data_mut();
+                t.wasi().flush(STDOUT);
+                t.wasi().flush(STDERR);
+                Err(Error::Exit(if status.is_ok() { 0 } else { 1 }))
+            },
+        )?
+        // Unstable in 0.2 (`cli-exit-with-code`), but some toolchains import it.
+        .func_wrap(
+            "exit-with-code",
+            |mut cx: StoreContextMut<'_, T>, (code,): (u8,)| -> Result<()> {
+                let t = cx.data_mut();
+                t.wasi().flush(STDOUT);
+                t.wasi().flush(STDERR);
+                Err(Error::Exit(code.into()))
+            },
+        )?;
 
     linker
         .instance(&iface("cli/stdin"))?
-        .func_wrap("get-stdin", |_: &mut T, (): ()| {
+        .func_wrap_data("get-stdin", |_: &mut T, (): ()| {
             (Resource::<InputStream>::new_own(STDIN),)
         })?;
     linker
         .instance(&iface("cli/stdout"))?
-        .func_wrap("get-stdout", |_: &mut T, (): ()| {
+        .func_wrap_data("get-stdout", |_: &mut T, (): ()| {
             (Resource::<OutputStream>::new_own(STDOUT),)
         })?;
     linker
         .instance(&iface("cli/stderr"))?
-        .func_wrap("get-stderr", |_: &mut T, (): ()| {
+        .func_wrap_data("get-stderr", |_: &mut T, (): ()| {
             (Resource::<OutputStream>::new_own(STDERR),)
         })?;
 
@@ -237,7 +254,7 @@ pub fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> Result<()> {
         .resource::<TerminalOutput>("terminal-output", |_, _| {})?;
     linker
         .instance(&iface("cli/terminal-stdin"))?
-        .func_wrap("get-terminal-stdin", |_: &mut T, (): ()| {
+        .func_wrap_data("get-terminal-stdin", |_: &mut T, (): ()| {
             (None::<Resource<TerminalInput>>,)
         })?;
     for (i, name) in [
@@ -246,7 +263,7 @@ pub fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> Result<()> {
     ] {
         linker
             .instance(&iface(i))?
-            .func_wrap(
+            .func_wrap_data(
                 name,
                 |_: &mut T, (): ()| (None::<Resource<TerminalOutput>>,),
             )?;
@@ -259,7 +276,7 @@ pub fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> Result<()> {
                 *e = None;
             }
         })?
-        .func_wrap(
+        .func_wrap_data(
             "[method]error.to-debug-string",
             |t: &mut T, (e,): (Borrow<IoError>,)| {
                 let msg = t.wasi().errors.get(e.rep() as usize).cloned().flatten();
@@ -277,18 +294,18 @@ pub fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> Result<()> {
                 *p = None;
             }
         })?
-        .func_wrap(
+        .func_wrap_data(
             "[method]pollable.ready",
             |t: &mut T, (p,): (Borrow<Pollable>,)| (t.wasi().wait_ms(p.rep()) == 0.0,),
         )?
-        .func_wrap_async(
+        .func_wrap_async_data(
             "[method]pollable.block",
             |t: &mut T, (p,): (Borrow<Pollable>,)| {
                 let ms = t.wasi().wait_ms(p.rep());
                 async move { sleep_ms(ms).await }
             },
         )?
-        .func_wrap_async("poll", |t: &mut T, (ps,): (Vec<Borrow<Pollable>>,)| {
+        .func_wrap_async_data("poll", |t: &mut T, (ps,): (Vec<Borrow<Pollable>>,)| {
             let waits: Vec<f64> = ps.iter().map(|p| t.wasi().wait_ms(p.rep())).collect();
             async move {
                 let soonest = waits.iter().copied().fold(f64::INFINITY, f64::min);
@@ -307,89 +324,89 @@ pub fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> Result<()> {
         .instance(&iface("io/streams"))?
         .resource::<InputStream>("input-stream", |_, _| {})?
         .resource::<OutputStream>("output-stream", |t: &mut T, rep| t.wasi().flush(rep))?
-        .func_wrap(
+        .func_wrap_data(
             "[method]output-stream.check-write",
             |_: &mut T, (_s,): (Borrow<OutputStream>,)| (Ok::<u64, StreamError>(1 << 20),),
         )?
-        .func_wrap(
+        .func_wrap_data(
             "[method]output-stream.write",
             |t: &mut T, (s, bytes): (Borrow<OutputStream>, Vec<u8>)| {
                 t.wasi().write(s.rep(), &bytes);
                 (Out::Ok(()),)
             },
         )?
-        .func_wrap(
+        .func_wrap_data(
             "[method]output-stream.blocking-write-and-flush",
             |t: &mut T, (s, bytes): (Borrow<OutputStream>, Vec<u8>)| {
                 t.wasi().write(s.rep(), &bytes);
                 (Out::Ok(()),)
             },
         )?
-        .func_wrap(
+        .func_wrap_data(
             "[method]output-stream.flush",
             |_: &mut T, (_s,): (Borrow<OutputStream>,)| (Out::Ok(()),),
         )?
-        .func_wrap(
+        .func_wrap_data(
             "[method]output-stream.blocking-flush",
             |_: &mut T, (_s,): (Borrow<OutputStream>,)| (Out::Ok(()),),
         )?
-        .func_wrap(
+        .func_wrap_data(
             "[method]output-stream.subscribe",
             |t: &mut T, (_s,): (Borrow<OutputStream>,)| (t.wasi().new_pollable(None),),
         )?
-        .func_wrap(
+        .func_wrap_data(
             "[method]input-stream.read",
             |_: &mut T, (_s, _n): (Borrow<InputStream>, u64)| {
                 (Err::<Vec<u8>, StreamError>(StreamError::Closed),)
             },
         )?
-        .func_wrap(
+        .func_wrap_data(
             "[method]input-stream.blocking-read",
             |_: &mut T, (_s, _n): (Borrow<InputStream>, u64)| {
                 (Err::<Vec<u8>, StreamError>(StreamError::Closed),)
             },
         )?
-        .func_wrap(
+        .func_wrap_data(
             "[method]input-stream.subscribe",
             |t: &mut T, (_s,): (Borrow<InputStream>,)| (t.wasi().new_pollable(None),),
         )?;
 
     linker
         .instance(&iface("clocks/monotonic-clock"))?
-        .func_wrap("now", |_: &mut T, (): ()| ((now_ms() * 1e6) as u64,))?
-        .func_wrap("resolution", |_: &mut T, (): ()| (1_000u64,))?
-        .func_wrap("subscribe-instant", |t: &mut T, (at,): (u64,)| {
+        .func_wrap_data("now", |_: &mut T, (): ()| ((now_ms() * 1e6) as u64,))?
+        .func_wrap_data("resolution", |_: &mut T, (): ()| (1_000u64,))?
+        .func_wrap_data("subscribe-instant", |t: &mut T, (at,): (u64,)| {
             (t.wasi().new_pollable(Some(at as f64 / 1e6)),)
         })?
-        .func_wrap("subscribe-duration", |t: &mut T, (d,): (u64,)| {
+        .func_wrap_data("subscribe-duration", |t: &mut T, (d,): (u64,)| {
             (t.wasi().new_pollable(Some(now_ms() + d as f64 / 1e6)),)
         })?;
     linker
         .instance(&iface("clocks/wall-clock"))?
-        .func_wrap("now", |_: &mut T, (): ()| {
+        .func_wrap_data("now", |_: &mut T, (): ()| {
             let ms = js_sys::Date::now();
             let secs = (ms / 1000.0).floor();
             (((secs as u64), ((ms - secs * 1000.0) * 1e6) as u32),)
         })?
-        .func_wrap("resolution", |_: &mut T, (): ()| ((0u64, 1_000_000u32),))?;
+        .func_wrap_data("resolution", |_: &mut T, (): ()| ((0u64, 1_000_000u32),))?;
 
     linker
         .instance(&iface("random/random"))?
-        .func_wrap("get-random-bytes", |_: &mut T, (n,): (u64,)| {
+        .func_wrap_data("get-random-bytes", |_: &mut T, (n,): (u64,)| {
             (random_bytes(n as usize),)
         })?
-        .func_wrap("get-random-u64", |_: &mut T, (): ()| (random_u64(),))?;
+        .func_wrap_data("get-random-u64", |_: &mut T, (): ()| (random_u64(),))?;
     linker
         .instance(&iface("random/insecure"))?
-        .func_wrap("get-insecure-random-bytes", |_: &mut T, (n,): (u64,)| {
+        .func_wrap_data("get-insecure-random-bytes", |_: &mut T, (n,): (u64,)| {
             (random_bytes(n as usize),)
         })?
-        .func_wrap("get-insecure-random-u64", |_: &mut T, (): ()| {
+        .func_wrap_data("get-insecure-random-u64", |_: &mut T, (): ()| {
             (random_u64(),)
         })?;
     linker
         .instance(&iface("random/insecure-seed"))?
-        .func_wrap("insecure-seed", |_: &mut T, (): ()| {
+        .func_wrap_data("insecure-seed", |_: &mut T, (): ()| {
             ((random_u64(), random_u64()),)
         })?;
 
@@ -399,7 +416,7 @@ pub fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> Result<()> {
         .resource::<DirectoryEntryStream>("directory-entry-stream", |_, _| {})?;
     linker
         .instance(&iface("filesystem/preopens"))?
-        .func_wrap("get-directories", |_: &mut T, (): ()| {
+        .func_wrap_data("get-directories", |_: &mut T, (): ()| {
             (Vec::<(Resource<Descriptor>, String)>::new(),)
         })?;
 

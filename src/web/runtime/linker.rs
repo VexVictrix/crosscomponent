@@ -82,35 +82,101 @@ pub struct LinkerInstance<'a, T> {
 }
 
 impl<T: 'static> LinkerInstance<'_, T> {
-    /// Define a host function. The closure gets the store's data and the
+    /// Define a host function. The closure gets the store's context and the
     /// lifted parameter tuple, and returns the result tuple.
+    ///
+    /// Through the context it can use the store's data and call exports of
+    /// other instances (not of the instance calling it, which is on the
+    /// stack). Returning `Err` traps the calling guest; the call that
+    /// entered the guest ([`super::TypedFunc::call_async`]) returns the
+    /// error.
+    ///
+    /// ```ignore
+    /// linker.instance("my:app/log@1.0.0")?.func_wrap(
+    ///     "write",
+    ///     |mut cx: StoreContextMut<'_, MyState>, (msg,): (String,)| {
+    ///         cx.data_mut().lines.push(msg);
+    ///         Ok(())
+    ///     },
+    /// )?;
+    /// ```
     pub fn func_wrap<P, R, F>(&mut self, name: &str, f: F) -> Result<&mut Self>
     where
         P: ValTypes + Lift,
         R: ValTypes + Lower + 'static,
-        F: Fn(&mut T, P) -> R + 'static,
+        F: Fn(StoreContextMut<'_, T>, P) -> Result<R> + 'static,
     {
         let def = Provider::Host(Rc::new(HostFuncDef::wrap(f)));
         self.linker.insert(self.interface.as_deref(), name, def)?;
         Ok(self)
     }
 
-    /// Define an async host function. The closure runs synchronously with
-    /// the store's data and returns a `'static` future; while it's pending,
-    /// the calling guest is suspended (JSPI) and the event loop keeps going.
+    /// Define an async host function. While its future is pending, the
+    /// calling guest is suspended (JSPI) and the event loop keeps going. The
+    /// future may hold the store context across `.await`s.
     ///
     /// Guests that may reach an async host function must be entered with
     /// [`super::TypedFunc::call_async`]; a plain `call` traps on suspension.
-    pub fn func_wrap_async<P, R, F, Fut>(&mut self, name: &str, f: F) -> Result<&mut Self>
+    ///
+    /// ```ignore
+    /// linker.instance("my:app/net@1.0.0")?.func_wrap_async(
+    ///     "fetch-len",
+    ///     |mut cx: StoreContextMut<'_, MyState>, (url,): (String,)| {
+    ///         Box::new(async move {
+    ///             let n = fetch_len(&url).await.map_err(Error::msg)?;
+    ///             cx.data_mut().fetches += 1;
+    ///             Ok((n,))
+    ///         })
+    ///     },
+    /// )?;
+    /// ```
+    pub fn func_wrap_async<P, R, F>(&mut self, name: &str, f: F) -> Result<&mut Self>
     where
         P: ValTypes + Lift,
         R: ValTypes + Lower + 'static,
-        F: Fn(&mut T, P) -> Fut + 'static,
-        Fut: std::future::Future<Output = R> + 'static,
+        F: for<'a> Fn(
+                StoreContextMut<'a, T>,
+                P,
+            ) -> Box<dyn std::future::Future<Output = Result<R>> + 'a>
+            + 'static,
     {
         let def = Provider::Host(Rc::new(HostFuncDef::wrap_async(f)));
         self.linker.insert(self.interface.as_deref(), name, def)?;
         Ok(self)
+    }
+
+    /// Shorthand for host functions that only need the store's data and
+    /// can't fail.
+    pub(crate) fn func_wrap_data<P, R>(
+        &mut self,
+        name: &str,
+        f: impl Fn(&mut T, P) -> R + 'static,
+    ) -> Result<&mut Self>
+    where
+        P: ValTypes + Lift,
+        R: ValTypes + Lower + 'static,
+    {
+        self.func_wrap(name, move |mut cx: StoreContextMut<'_, T>, p| {
+            Ok(f(cx.data_mut(), p))
+        })
+    }
+
+    /// Shorthand for async host functions that only need the store's data
+    /// before their first `.await`, and can't fail.
+    pub(crate) fn func_wrap_async_data<P, R, Fut>(
+        &mut self,
+        name: &str,
+        f: impl Fn(&mut T, P) -> Fut + 'static,
+    ) -> Result<&mut Self>
+    where
+        P: ValTypes + Lift,
+        R: ValTypes + Lower + 'static,
+        Fut: std::future::Future<Output = R> + 'static,
+    {
+        self.func_wrap_async(name, move |mut cx: StoreContextMut<'_, T>, p| {
+            let fut = f(cx.data_mut(), p);
+            Box::new(async move { Ok(fut.await) })
+        })
     }
 
     /// Define a resource type implemented by the host, identified by the Rust
@@ -176,8 +242,13 @@ impl<T: 'static> Linker<T> {
 
     /// Make every export of `instance` available to later instantiations
     /// in the same store.
-    pub fn define_instance_exports(&mut self, store: &Store<T>, instance: &Instance) -> Result<()> {
-        let data = &store.instances[instance.id as usize];
+    pub fn define_instance_exports(
+        &mut self,
+        store: impl AsContext<Data = T>,
+        instance: &Instance,
+    ) -> Result<()> {
+        let store = store.as_context();
+        let data = &store.0.instances[instance.id as usize];
         for (k, e) in data.plan.exports.iter().enumerate() {
             let p = Provider::Export {
                 instance: instance.id,
@@ -275,10 +346,13 @@ impl<T: 'static> Linker<T> {
 
     pub async fn instantiate_async(
         &self,
-        store: &mut Store<T>,
+        mut store: impl AsContextMut<Data = T>,
         component: &Component,
     ) -> Result<Instance> {
+        let store = store.as_context_mut().0;
         let plan = component.plan.clone();
+        // The id the new instance will have: its imports' caller.
+        let id = store.instances.len() as u32;
         // Fail fast, before compiling anything, if an import can't be satisfied.
         for imp in &plan.lowered_imports {
             if self.resolve(imp).is_none() && !self.stubbable(imp) {
@@ -335,6 +409,7 @@ impl<T: 'static> Linker<T> {
                 let value = match arg {
                     CoreSource::Lowered(k) => self.link_import(
                         store,
+                        id,
                         &plan,
                         &core_exports,
                         *k as usize,
@@ -358,7 +433,7 @@ impl<T: 'static> Linker<T> {
             }
             // Synchronous instantiation, so a start function that calls host
             // imports runs while this store is the current one.
-            let _entered = host_func::enter(&mut store.host);
+            let _entered = host_func::enter(store);
             let instance = WebAssembly::Instance::new(&modules[*module as usize], &imports)
                 .map_err(|e| js_err("instantiate", e))?;
             core_exports.push(instance.exports());
@@ -373,7 +448,8 @@ impl<T: 'static> Linker<T> {
             }
         }
 
-        let id = store.instances.len() as u32;
+        debug_assert_eq!(id, store.instances.len() as u32);
+        store.host.set_on_stack(id, false);
         store.instances.push(InstanceData {
             plan,
             core_exports,
@@ -387,6 +463,7 @@ impl<T: 'static> Linker<T> {
     fn link_import(
         &self,
         store: &mut Store<T>,
+        caller: u32,
         plan: &LinkPlan,
         core_exports: &[Object],
         k: usize,
@@ -418,22 +495,13 @@ impl<T: 'static> Linker<T> {
                     (&def.params, &def.results),
                     &[],
                 )?;
-                let (callee, dispatch) = match &def.kind {
-                    host_func::HostKind::Sync(call) => (
-                        CalleeAbi::Host {
-                            func_id: store.host.register(call),
-                        },
-                        store.funcref(
-                            host_func::cc_host_dispatch as *const () as usize,
-                            "dispatch",
-                        )?,
-                    ),
-                    host_func::HostKind::Async(call) => (
-                        CalleeAbi::HostAsync {
-                            func_id: store.host.register_async(call),
-                        },
-                        host_func::suspending_dispatch(),
-                    ),
+                let callee = store.host.register(&def, caller);
+                let dispatch = match callee {
+                    CalleeAbi::HostAsync { .. } => host_func::suspending_dispatch(),
+                    _ => store.funcref(
+                        host_func::cc_host_dispatch as *const () as usize,
+                        "dispatch",
+                    )?,
                 };
                 let reenter =
                     store.funcref(host_func::cc_reenter as *const () as usize, "reenter")?;

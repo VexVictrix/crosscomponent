@@ -2,7 +2,7 @@
 //! independent canonical-ABI implementation to test `bindgen!` against.
 wit_bindgen::generate!({ path: "../../wit/greeter.wit", world: "greeter" });
 
-use exports::my::greeter::api::{Guest, Mood, Person, Shape};
+use exports::my::greeter::api::{Guest, Mood, Perms, Person, Shape};
 use my::greeter::host;
 
 struct Component;
@@ -37,6 +37,10 @@ impl Guest for Component {
         let mut p = host::lookup(&name)?;
         p.tags.push("found".into());
         Ok(p)
+    }
+
+    fn grant(name: String, extra: Perms) -> Perms {
+        (host::allowed(&name) | extra) - Perms::EXEC
     }
 }
 

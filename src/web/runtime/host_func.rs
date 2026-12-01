@@ -13,24 +13,34 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 
+use super::Store;
+use super::context::StoreContextMut;
 use super::host_abi::{Lift, Lower, LowerCx, cc_host_realloc};
 use crate::shared::abi::ValType;
+use crate::shared::error::{Error, Result};
 use crate::shared::typed::ValTypes;
+use crate::web::compile::fact::adapt::CalleeAbi;
 
 /// A type-erased host function. It reads args from `args` and writes
 /// results to `results` (both host addresses). The returned value keeps the
 /// results' borrowed data alive until post-return.
-pub(crate) type HostCall<T> = dyn Fn(&mut T, u32, u32) -> Box<dyn Any>;
+pub(crate) type HostCall<T> = dyn Fn(StoreContextMut<'_, T>, u32, u32) -> Result<Box<dyn Any>>;
 
 /// Lowers an async host function's results once its future completes.
 pub(crate) type FinishFn = Box<dyn FnOnce(u32) -> Box<dyn Any>>;
 
+type LocalFuture<'a, X> = Pin<Box<dyn Future<Output = X> + 'a>>;
+
 /// A type-erased async host function: lifts its args from `args`, then
-/// returns a future that yields a [`FinishFn`].
+/// returns a future that yields a [`FinishFn`]. The future may use the
+/// store until it completes (see [`Dispatch::start_async`]); it gets the
+/// store as a pointer so this type needs no `T: 'static` bound.
 pub(crate) type HostAsyncCall<T> =
-    dyn Fn(&mut T, u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = FinishFn>>>;
+    dyn Fn(*mut Store<T>, u32) -> LocalFuture<'static, Result<FinishFn>>;
 
 pub(crate) enum HostKind<T> {
     Sync(Rc<HostCall<T>>),
@@ -43,28 +53,53 @@ pub(crate) struct HostFuncDef<T> {
     pub kind: HostKind<T>,
 }
 
+/// Lower `r` into the adapter's results buffer, keeping it alive until
+/// post-return.
+fn finish<R: ValTypes + Lower + 'static>(r: R, results: u32) -> Box<dyn Any> {
+    let mut cx = LowerCx::default();
+    // SAFETY: the adapter allocated R::SIZE bytes at `results`.
+    unsafe { r.store(results as *mut u8, &mut cx) };
+    Box::new(Pending {
+        _value: Box::new((r, cx)),
+        results,
+        size: R::SIZE,
+        align: R::ALIGN,
+    })
+}
+
+/// Lift the args tuple and free its buffer.
+///
+/// # Safety
+/// The adapter wrote a canonical `P` tuple at `args`, in a buffer it got
+/// from `cc_host_realloc(P::ALIGN, P::SIZE)`.
+unsafe fn take_args<P: ValTypes + Lift>(args: u32) -> P {
+    let p = unsafe { P::load(args as *const u8) };
+    cc_host_realloc(args as i32, P::SIZE as i32, P::ALIGN as i32, 0);
+    p
+}
+
+/// Free the results buffer of a call that failed (the adapter traps and
+/// never runs post-return).
+fn free_results<R: ValTypes>(results: u32) {
+    cc_host_realloc(results as i32, R::SIZE as i32, R::ALIGN as i32, 0);
+}
+
 impl<T: 'static> HostFuncDef<T> {
     pub fn wrap<P, R, F>(f: F) -> Self
     where
         P: ValTypes + Lift,
         R: ValTypes + Lower + 'static,
-        F: Fn(&mut T, P) -> R + 'static,
+        F: Fn(StoreContextMut<'_, T>, P) -> Result<R> + 'static,
     {
-        let call = move |data: &mut T, args: u32, results: u32| -> Box<dyn Any> {
-            // SAFETY: the adapter wrote a canonical P tuple at `args`, in a
-            // buffer it got from cc_host_realloc(P::ALIGN, P::SIZE).
-            let p = unsafe { P::load(args as *const u8) };
-            cc_host_realloc(args as i32, P::SIZE as i32, P::ALIGN as i32, 0);
-            let r = f(data, p);
-            let mut cx = LowerCx::default();
-            // SAFETY: the adapter allocated R::SIZE bytes at `results`.
-            unsafe { r.store(results as *mut u8, &mut cx) };
-            Box::new(Pending {
-                _value: Box::new((r, cx)),
-                results,
-                size: R::SIZE,
-                align: R::ALIGN,
-            })
+        let call = move |cx: StoreContextMut<'_, T>, args: u32, results: u32| {
+            let p = unsafe { take_args::<P>(args) };
+            match f(cx, p) {
+                Ok(r) => Ok(finish(r, results)),
+                Err(e) => {
+                    free_results::<R>(results);
+                    Err(e)
+                }
+            }
         };
         Self {
             params: P::val_types(),
@@ -73,41 +108,39 @@ impl<T: 'static> HostFuncDef<T> {
         }
     }
 
-    /// An async host function. The closure runs synchronously with the
-    /// store's data and returns a `'static` future. While the future is
-    /// pending, the calling guest's stack is suspended (JSPI) and the
-    /// browser's event loop keeps running.
-    pub fn wrap_async<P, R, F, Fut>(f: F) -> Self
+    /// An async host function. While its future is pending, the calling
+    /// guest's stack is suspended (JSPI) and the browser's event loop keeps
+    /// running. The future may use the store context throughout.
+    pub fn wrap_async<P, R, F>(f: F) -> Self
     where
         P: ValTypes + Lift,
         R: ValTypes + Lower + 'static,
-        F: Fn(&mut T, P) -> Fut + 'static,
-        Fut: std::future::Future<Output = R> + 'static,
+        F: for<'a> Fn(StoreContextMut<'a, T>, P) -> Box<dyn Future<Output = Result<R>> + 'a>
+            + 'static,
     {
-        let call = move |data: &mut T, args: u32| {
-            // SAFETY: as in `wrap`.
-            let p = unsafe { P::load(args as *const u8) };
-            cc_host_realloc(args as i32, P::SIZE as i32, P::ALIGN as i32, 0);
-            let fut = f(data, p);
+        let call = move |store: *mut Store<T>, args: u32| {
+            let p = unsafe { take_args::<P>(args) };
+            // SAFETY: see `Dispatch::start_async`.
+            let cx = StoreContextMut(unsafe { &mut *store });
+            let fut = Box::into_pin(f(cx, p));
             Box::pin(async move {
-                let r = fut.await;
-                Box::new(move |results: u32| -> Box<dyn Any> {
-                    let mut cx = LowerCx::default();
-                    unsafe { r.store(results as *mut u8, &mut cx) };
-                    Box::new(Pending {
-                        _value: Box::new((r, cx)),
-                        results,
-                        size: R::SIZE,
-                        align: R::ALIGN,
-                    })
-                }) as FinishFn
-            }) as std::pin::Pin<Box<dyn std::future::Future<Output = FinishFn>>>
+                let r = fut.await?;
+                Ok(Box::new(move |results: u32| finish(r, results)) as FinishFn)
+            }) as LocalFuture<'static, Result<FinishFn>>
         };
         Self {
             params: P::val_types(),
             results: R::val_types(),
             kind: HostKind::Async(Rc::new(call)),
         }
+    }
+}
+
+impl<T> HostFuncDef<T> {
+    /// The results buffer size and alignment, for freeing it on failure.
+    fn results_layout(&self) -> (u32, u32) {
+        let t = ValType::Record(self.results.clone());
+        (t.size(), t.alignment())
     }
 }
 
@@ -125,27 +158,60 @@ impl Drop for Pending {
     }
 }
 
-/// Implemented by a store's host-call state.
+/// Implemented by [`Store`]: what the `extern "C"` thunks need, without
+/// knowing the store's data type.
 pub(crate) trait Dispatch {
-    fn call(&mut self, id: u32, args: u32, results: u32);
+    /// Run sync host function `id`. Returns the adapter's status: 0, or 1
+    /// if it failed (its error is kept for the caller).
+    fn call(&mut self, id: u32, args: u32, results: u32) -> i32;
     fn post_return(&mut self, id: u32);
     fn resources(&mut self) -> *mut Resources;
     fn host_dtor(&mut self, id: u32, rep: u32);
-    fn start_async(
+    /// Start async host function `id`.
+    ///
+    /// The future holds a `'static` context made from this store's pointer.
+    /// That's sound because the store stays exclusively borrowed by the
+    /// `call_async` that's driving the suspended guest until the future
+    /// completes, and nothing else can reach it meanwhile.
+    ///
+    /// Also returns whether the caller was already on the stack, to pass
+    /// back to `finish_async`.
+    fn start_async(&mut self, id: u32, args: u32)
+    -> (LocalFuture<'static, Result<FinishFn>>, bool);
+    /// An async call's results are ready (or it failed: `Err`).
+    fn finish_async(
         &mut self,
         id: u32,
-        args: u32,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = FinishFn>>>;
-    fn push_pending(&mut self, keep: Box<dyn Any>);
+        done: Result<Box<dyn Any>>,
+        results: u32,
+        was_on_stack: bool,
+    ) -> i32;
+}
+
+/// A host function as linked into one importing instance.
+pub(crate) struct Linked<C: ?Sized> {
+    pub call: Rc<C>,
+    /// The importing (calling) component instance. It's on the stack while
+    /// the host function runs, so it can't be re-entered.
+    pub caller: u32,
+    /// Results buffer `(size, align)`.
+    results: (u32, u32),
 }
 
 pub(crate) struct HostState<T> {
     pub data: T,
-    pub funcs: Vec<Rc<HostCall<T>>>,
-    pub async_funcs: Vec<Rc<HostAsyncCall<T>>>,
+    pub funcs: Vec<Linked<HostCall<T>>>,
+    pub async_funcs: Vec<Linked<HostAsyncCall<T>>>,
     pending: Vec<Box<dyn Any>>,
     pub resources: Resources,
     host_dtors: Vec<Rc<dyn Fn(&mut T, u32)>>,
+    /// The error of the host function that just failed, until the call
+    /// that entered the guest reports it.
+    pub trap: Option<Error>,
+    /// Per instance: whether it's on the stack (entered from the host, or
+    /// calling a host function). The component model forbids re-entering
+    /// an instance that's on the stack.
+    pub on_stack: Vec<bool>,
 }
 
 impl<T> HostState<T> {
@@ -157,6 +223,8 @@ impl<T> HostState<T> {
             pending: Vec::new(),
             resources: Resources::new(),
             host_dtors: Vec::new(),
+            trap: None,
+            on_stack: Vec::new(),
         }
     }
 
@@ -173,51 +241,132 @@ impl<T> HostState<T> {
         ty
     }
 
-    /// Register a host function with this store, reusing its id if it's
-    /// already registered.
-    pub fn register(&mut self, call: &Rc<HostCall<T>>) -> u32 {
-        if let Some(i) = self.funcs.iter().position(|f| Rc::ptr_eq(f, call)) {
-            return i as u32;
+    /// Register host function `def` as imported by instance `caller`.
+    pub fn register(&mut self, def: &HostFuncDef<T>, caller: u32) -> CalleeAbi {
+        let results = def.results_layout();
+        fn find<C: ?Sized>(v: &[Linked<C>], call: &Rc<C>, caller: u32) -> Option<u32> {
+            v.iter()
+                .position(|l| Rc::ptr_eq(&l.call, call) && l.caller == caller)
+                .map(|i| i as u32)
         }
-        self.funcs.push(call.clone());
-        self.funcs.len() as u32 - 1
+        match &def.kind {
+            HostKind::Sync(call) => {
+                let func_id = find(&self.funcs, call, caller).unwrap_or_else(|| {
+                    self.funcs.push(Linked {
+                        call: call.clone(),
+                        caller,
+                        results,
+                    });
+                    self.funcs.len() as u32 - 1
+                });
+                CalleeAbi::Host { func_id }
+            }
+            HostKind::Async(call) => {
+                let func_id = find(&self.async_funcs, call, caller).unwrap_or_else(|| {
+                    self.async_funcs.push(Linked {
+                        call: call.clone(),
+                        caller,
+                        results,
+                    });
+                    self.async_funcs.len() as u32 - 1
+                });
+                CalleeAbi::HostAsync { func_id }
+            }
+        }
     }
 
-    pub fn register_async(&mut self, call: &Rc<HostAsyncCall<T>>) -> u32 {
-        if let Some(i) = self.async_funcs.iter().position(|f| Rc::ptr_eq(f, call)) {
-            return i as u32;
+    /// Mark instance `id` as on (or off) the stack, returning whether it was.
+    pub fn set_on_stack(&mut self, id: u32, on: bool) -> bool {
+        let i = id as usize;
+        if i >= self.on_stack.len() {
+            self.on_stack.resize(i + 1, false);
         }
-        self.async_funcs.push(call.clone());
-        self.async_funcs.len() as u32 - 1
+        std::mem::replace(&mut self.on_stack[i], on)
+    }
+
+    /// Enter instance `id` from the host: fails if it's already on the
+    /// stack. (`id` is always in range: instantiation sizes `on_stack`.)
+    #[inline(always)]
+    pub fn enter_instance(&mut self, id: u32) -> Result<()> {
+        let slot = &mut self.on_stack[id as usize];
+        if *slot {
+            return Err(reentry_error());
+        }
+        *slot = true;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn leave_instance(&mut self, id: u32) {
+        self.on_stack[id as usize] = false;
     }
 }
 
-impl<T> Dispatch for HostState<T> {
-    fn call(&mut self, id: u32, args: u32, results: u32) {
-        let f = self.funcs[id as usize].clone();
-        let keep = f(&mut self.data, args, results);
-        self.pending.push(keep);
+#[cold]
+fn reentry_error() -> Error {
+    Error::Trap("cannot enter a component instance that is already on the stack".into())
+}
+
+impl<T: 'static> Dispatch for Store<T> {
+    fn call(&mut self, id: u32, args: u32, results: u32) -> i32 {
+        let l = &self.host.funcs[id as usize];
+        let (f, caller) = (l.call.clone(), l.caller);
+        let was = self.host.set_on_stack(caller, true);
+        let r = f(StoreContextMut(self), args, results);
+        self.host.set_on_stack(caller, was);
+        match r {
+            Ok(keep) => {
+                self.host.pending.push(keep);
+                0
+            }
+            Err(e) => {
+                self.host.trap = Some(e);
+                1
+            }
+        }
     }
     fn post_return(&mut self, _id: u32) {
-        self.pending.pop();
+        self.host.pending.pop();
     }
     fn resources(&mut self) -> *mut Resources {
-        &mut self.resources
+        &mut self.host.resources
     }
     fn host_dtor(&mut self, id: u32, rep: u32) {
-        let f = self.host_dtors[id as usize].clone();
-        f(&mut self.data, rep);
+        let f = self.host.host_dtors[id as usize].clone();
+        f(&mut self.host.data, rep);
     }
     fn start_async(
         &mut self,
         id: u32,
         args: u32,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = FinishFn>>> {
-        let f = self.async_funcs[id as usize].clone();
-        f(&mut self.data, args)
+    ) -> (LocalFuture<'static, Result<FinishFn>>, bool) {
+        let l = &self.host.async_funcs[id as usize];
+        let (f, caller) = (l.call.clone(), l.caller);
+        // The caller stays on the stack until `finish_async`.
+        let was = self.host.set_on_stack(caller, true);
+        (f(self as *mut Store<T>, args), was)
     }
-    fn push_pending(&mut self, keep: Box<dyn Any>) {
-        self.pending.push(keep);
+    fn finish_async(
+        &mut self,
+        id: u32,
+        done: Result<Box<dyn Any>>,
+        results: u32,
+        was_on_stack: bool,
+    ) -> i32 {
+        let l = &self.host.async_funcs[id as usize];
+        let (caller, (size, align)) = (l.caller, l.results);
+        self.host.set_on_stack(caller, was_on_stack);
+        match done {
+            Ok(keep) => {
+                self.host.pending.push(keep);
+                0
+            }
+            Err(e) => {
+                cc_host_realloc(results as i32, size as i32, align as i32, 0);
+                self.host.trap = Some(e);
+                1
+            }
+        }
     }
 }
 
@@ -234,9 +383,9 @@ impl Drop for Entered {
     }
 }
 
-/// Make `state` the target of host calls until the guard drops.
-pub(crate) fn enter<T: 'static>(state: &mut HostState<T>) -> Entered {
-    let p: *mut dyn Dispatch = state as *mut HostState<T>;
+/// Make `store` the target of host calls until the guard drops.
+pub(crate) fn enter<T: 'static>(store: &mut Store<T>) -> Entered {
+    let p: *mut dyn Dispatch = store as *mut Store<T>;
     Entered(CURRENT.replace(Some(p)))
 }
 
@@ -246,9 +395,10 @@ fn current() -> *mut dyn Dispatch {
         .expect("guest called a host function outside of a store call")
 }
 
-pub extern "C" fn cc_host_dispatch(id: i32, args: i32, results: i32) {
-    // SAFETY: the pointer is set by `enter` from a `&mut HostState` that is
-    // exclusively borrowed for the whole guest call.
+pub extern "C" fn cc_host_dispatch(id: i32, args: i32, results: i32) -> i32 {
+    // SAFETY: the pointer is set by `enter` from a `&mut Store` that is
+    // exclusively borrowed for the whole guest call, and isn't used by its
+    // owner until the guest returns.
     unsafe { (*current()).call(id as u32, args as u32, results as u32) }
 }
 
@@ -594,8 +744,9 @@ pub extern "C" fn cc_stub_called(id: i32) {
 // ---------------------------------------------------------------------------
 
 thread_local! {
-    /// Stores with an async host call in flight, by token.
-    static TOKENS: std::cell::RefCell<Vec<Option<*mut dyn Dispatch>>> =
+    /// Async host calls in flight, by token: the store and, once the call
+    /// is done, the adapter's status.
+    static TOKENS: std::cell::RefCell<Vec<Option<(*mut dyn Dispatch, i32)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static SUSPENDING: std::cell::OnceCell<wasm_bindgen::JsValue> = const { std::cell::OnceCell::new() };
 }
@@ -603,11 +754,11 @@ thread_local! {
 fn take_token(ptr: *mut dyn Dispatch) -> u32 {
     TOKENS.with_borrow_mut(|t| match t.iter().position(Option::is_none) {
         Some(i) => {
-            t[i] = Some(ptr);
+            t[i] = Some((ptr, 0));
             i as u32
         }
         None => {
-            t.push(Some(ptr));
+            t.push(Some((ptr, 0)));
             t.len() as u32 - 1
         }
     })
@@ -615,9 +766,12 @@ fn take_token(ptr: *mut dyn Dispatch) -> u32 {
 
 /// Called by an adapter right after an async host call resumes: make that
 /// call's store current again (other stores may have run meanwhile).
-pub extern "C" fn cc_reenter(token: i32) {
-    let ptr = TOKENS.with_borrow_mut(|t| t[token as usize].take().expect("stale async token"));
+/// Returns non-zero if the host function failed.
+pub extern "C" fn cc_reenter(token: i32) -> i32 {
+    let (ptr, status) =
+        TOKENS.with_borrow_mut(|t| t[token as usize].take().expect("stale async token"));
     CURRENT.set(Some(ptr));
+    status
 }
 
 /// The JSPI `Suspending` import every async host adapter calls:
@@ -634,14 +788,20 @@ pub(crate) fn suspending_dispatch() -> wasm_bindgen::JsValue {
                     let token = take_token(ptr);
                     // SAFETY: the store is exclusively borrowed by the
                     // `call_async` future driving this guest call.
-                    let fut = unsafe { (*ptr).start_async(id as u32, args as u32) };
+                    let (fut, was) = unsafe { (*ptr).start_async(id as u32, args as u32) };
                     wasm_bindgen_futures::future_to_promise(async move {
-                        let finish = fut.await;
+                        let done = fut.await;
                         // Lowering may touch resources, so enter the store.
                         let prev = CURRENT.replace(Some(ptr));
-                        let keep = finish(results as u32);
-                        unsafe { (*ptr).push_pending(keep) };
+                        let done = done.map(|finish| finish(results as u32));
+                        let status =
+                            unsafe { (*ptr).finish_async(id as u32, done, results as u32, was) };
                         CURRENT.set(prev);
+                        TOKENS.with_borrow_mut(|t| {
+                            if let Some(e) = &mut t[token as usize] {
+                                e.1 = status;
+                            }
+                        });
                         Ok(wasm_bindgen::JsValue::from(token))
                     })
                 },

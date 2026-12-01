@@ -64,7 +64,7 @@ async fn instantiate_and_run(engine: &Engine, component: &Component) -> (f64, f6
         return (t1 - t0, 0.0);
     };
     let run = inst
-        .get_typed_func::<(), (Result<(), ()>,), _>(&mut store, &name)
+        .get_typed_func::<(), (Result<(), ()>,)>(&mut store, &name)
         .unwrap();
     run.call_async(&mut store, ()).await.unwrap().0.unwrap();
     (t1 - t0, now() - t1)
