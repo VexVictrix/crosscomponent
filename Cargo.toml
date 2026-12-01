@@ -30,9 +30,11 @@ wasmtime = { version = "51", default-features = false, features = [
     "cranelift", "runtime", "std", "component-model", "async", "parallel-compilation",
 ] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
+wasmtime-wasi-http = { version = "51", default-features = false, features = ["p2", "default-send-request"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 
 [build-dependencies]
 wat = "1"
@@ -44,7 +46,18 @@ wat = "1"
 # Enables tests/web_compile_timing.rs, which needs the large fixture built by
 # `python tests/guests/build.py --big` (it isn't committed).
 compile-timing = []
+# `wasi:http/outgoing-handler`: built on `fetch` in the browser and on
+# wasmtime-wasi-http natively (which pulls in hyper and rustls).
+wasi-http = ["dep:wasmtime-wasi-http"]
 
 [[test]]
 name = "web_compile_timing"
 required-features = ["compile-timing"]
+
+[[test]]
+name = "native_http"
+required-features = ["wasi-http"]
+
+[[bench]]
+name = "native"
+harness = false

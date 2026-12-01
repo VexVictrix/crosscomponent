@@ -91,6 +91,27 @@ async fn wasi_exit_status() {
     assert!(matches!(err, Error::Exit(1)), "{err}");
 }
 
+// ---- WASI stdin ----
+
+const CAT: &[u8] = include_bytes!("fixtures/cat_wasip2.wasm");
+
+#[portable_test]
+async fn wasi_stdin_is_read_to_the_end() {
+    let engine = engine();
+    let c = Component::new(&engine, CAT).unwrap();
+    let mut store = Store::new(&engine, WasiCtx::capturing());
+    let input = "line one\nline two: héllo 🌍\n".repeat(500);
+    store.data_mut().set_stdin(input.clone());
+    let mut linker = Linker::new(&engine);
+    wasi::add_to_linker(&mut linker).unwrap();
+    let inst = linker.instantiate_async(&mut store, &c).await.unwrap();
+    let run = inst
+        .get_typed_func::<(), (Result<(), ()>,)>(&mut store, &run_export(&c))
+        .unwrap();
+    assert_eq!(run.call_async(&mut store, ()).await.unwrap(), (Ok(()),));
+    assert_eq!(store.data().captured(), input);
+}
+
 // ---- Host functions: store access, errors, callbacks, flags ----
 
 crosscomponent::flags! {

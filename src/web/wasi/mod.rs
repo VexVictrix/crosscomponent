@@ -15,6 +15,12 @@
 
 #[cfg(target_arch = "wasm32")]
 mod host;
+#[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+pub mod http;
+// Compiled natively only for its layout tests.
+#[cfg(all(feature = "wasi-http", any(target_arch = "wasm32", test)))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod http_types;
 
 #[cfg(target_arch = "wasm32")]
 pub use host::{

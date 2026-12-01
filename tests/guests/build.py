@@ -4,7 +4,7 @@
 Works on Linux, macOS and Windows. Requires Python 3.8+ and
 `rustup target add wasm32-wasip2`.
 
-    python tests/guests/build.py            # hello, sleeper, greeter
+    python tests/guests/build.py            # hello, sleeper, greeter, cat, fetcher
     python tests/guests/build.py --big      # also the large timing guest
     python tests/guests/build.py greeter    # only the named guests
     python tests/guests/build.py --wac      # only the wac compositions (needs `wac`, `wasm-tools`)
@@ -21,7 +21,7 @@ FIXTURES = HERE.parent / "fixtures"
 TARGET = "wasm32-wasip2"
 
 # Committed fixtures, needed by the browser tests.
-DEFAULT_GUESTS = ["hello", "sleeper", "greeter"]
+DEFAULT_GUESTS = ["hello", "sleeper", "greeter", "cat", "fetcher"]
 # Not committed (1.8 MB, slow to build); only the `compile-timing` test uses it.
 OPTIONAL_GUESTS = ["big"]
 

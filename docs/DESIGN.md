@@ -358,9 +358,10 @@ data implements `WasiView` (holding a `WasiCtx`) the following:
 |-----------|-----------|
 | `wasi:cli/environment` | args, env and cwd from `WasiCtx` |
 | `wasi:cli/exit` | flushes output, then traps |
-| `wasi:cli/std{in,out,err}`, `wasi:io/streams` | stdout/stderr go to `console.log` / `console.error`, line-buffered, or into `WasiCtx::capture`. Stdin reads report `closed`. |
+| `wasi:cli/std{in,out,err}`, `wasi:io/streams` | stdout/stderr go to `console.log` / `console.error`, line-buffered, or into `WasiCtx::capture`. Stdin reads the bytes given to `WasiCtx::set_stdin`, then reports `closed`. |
 | `wasi:cli/terminal-*` | no terminal (`none`) |
-| `wasi:io/error`, `wasi:io/poll` | host resources; every pollable is always ready |
+| `wasi:io/error`, `wasi:io/poll` | host resources; pollables are ready now, at a deadline (timers), or when a JS promise settles (fetches, body reads); `block`/`poll` suspend the guest through JSPI |
+| `wasi:http/{types,outgoing-handler}` | with the `wasi-http` feature: `fetch` (see below) |
 | `wasi:clocks/*` | `performance.now()` / `Date.now()` |
 | `wasi:random/*` | `crypto.getRandomValues` |
 | `wasi:filesystem/preopens` | no directories |
@@ -371,6 +372,24 @@ data implements `WasiView` (holding a `WasiCtx`) the following:
   import more of WASI than they use still link.
 - **Versions:** interfaces are defined at `@0.2.99`, so semver matching
   satisfies any 0.2.x import.
+- **`wasi:http`** (feature `wasi-http`, `crosscomponent::wasi::http::add_to_linker`):
+  - Requests go through `fetch`; the response future's pollable waits on
+    its promise, and the body is an input stream over the response's
+    `ReadableStream` reader, read chunk by chunk.
+  - Browsers can't stream request bodies, so a request is sent when its
+    body is finished (or at `handle` if no body was taken). Waiting for
+    the response first gives `internal-error`; dropping the body without
+    `finish` abandons the request.
+  - CORS applies. A blocked or failed request (indistinguishable to a page)
+    is `HTTP-request-denied`, a timeout `connection-timeout`. Headers pages
+    may not set (`host`, `content-length`, `connection`, `sec-*`, ...) give
+    `header-error.forbidden`; cross-origin responses only expose
+    CORS-safelisted headers; trailers are always `none`.
+  - The connect and first-byte timeouts abort the `fetch`;
+    `between-bytes-timeout` is ignored. Server-side resources are types
+    only, their functions stubs.
+  - Natively the same call adds wasmtime-wasi-http, sharing the
+    `WasiCtx`'s resource table.
 - **Validated** with a real Rust std `wasm32-wasip2` binary
   (`tests/guests/hello`, rebuilt by `tests/guests/build.py`). It uses args,
   HashMap seeding through `wasi:random`, both clocks, stdout and stderr.
@@ -809,6 +828,49 @@ Chrome and Firefox.
     host errors, host → guest callbacks, re-entry, flags, async host
     functions, host-defined resources, instance linking, nested exports,
     the `bindgen!` greeter, and dynamic values with `func_new`.
+
+**Phase 8 — stdin, `wasi:http`, native benchmarks**
+- **Status: done.**
+  - **stdin** on both backends: `WasiCtx::set_stdin(bytes)`. In the browser,
+    streams and pollables are now tables (`Slab`s) instead of fixed stdio
+    reps, which `wasi:http` builds on.
+  - **`wasi:http/outgoing-handler`** behind the `wasi-http` feature: `fetch`
+    in the browser (section 9), wasmtime-wasi-http natively. Same API:
+    `wasi::add_to_linker` then `wasi::http::add_to_linker`.
+  - **Tests:** a Rust `wasm32-wasip2` client (`tests/guests/fetcher`, using
+    the `wasip2` crate) runs GET and POST (body written after `handle`)
+    against a localhost echo server natively (`tests/native_http.rs`) and
+    against the test runner's origin in Chrome (`tests/web_wasi.rs`), plus
+    error mapping. `tests/guests/cat` checks stdin in the portable suite.
+  - **Native benchmarks** (`cargo bench --bench native`, criterion,
+    `benches/native.rs`; same components as the browser `bench_*` tests).
+    Linux x86-64 desktop, release, against the Chromium numbers above:
+
+    | measurement | native (wasmtime 51) | raw wasmtime | browser |
+    |-------------|----------------------|--------------|---------|
+    | host → guest scalar `add`, typed `call` | ~72 ns | ~72 ns | ~27 ns (direct ~13 ns) |
+    | same, `call_async` | ~196 ns | | ~4.3 µs |
+    | same, dynamic `Val` | ~221 ns | | (~110 ns for `classify`) |
+    | `concat` 8 B | ~257 ns | ~252 ns | ~85 ns |
+    | `concat` 1 KiB | ~319 ns | ~316 ns | ~200 ns |
+    | `concat` 64 KiB | ~4.7 µs (~26 GB/s) | ~4.7 µs | (~18 GB/s) |
+    | echo 1 KiB, UTF-8 / UTF-16 guest | ~0.81 / ~2.5 µs | | |
+    | guest → guest + host call, wac-composed | ~131 ns (`call`) | | |
+    | guest → guest + host call, linked at runtime | ~9.4 µs (`call_async`) | | ~4 ns guest → guest |
+    | compile hello (103 KB) | ~16 ms (Cranelift) | | ~1–2 ms (lazy) |
+    | instantiate + run hello with WASI | ~54 µs | | ~1.5 ms warm |
+
+    - The wrapper costs nothing measurable: typed calls match raw wasmtime.
+    - Calls into wasm are cheaper in the browser: the generated adapters
+      are plain wasm calls, while wasmtime's host → guest entry is ~70 ns.
+    - Instantiation and WASI are much faster natively (no JS objects to
+      build, no per-instance adapter compilation), compilation slower
+      (Cranelift compiles eagerly; V8 compiles lazily).
+    - **Runtime-linked instances are slow natively:** each forwarded call is
+      an async host function running `Func::call_async`, which sets up a
+      new fiber per call (~9 µs). wac-composed components avoid it, since
+      wasmtime fuses the adapter. A faster forwarder is a possible
+      follow-up.
 
 ---
 

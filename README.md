@@ -7,8 +7,9 @@ backends:
   components with multi-memory `memory.copy` through generated adapters.
 - **Native** (every other target): the same API on wasmtime.
 
-Status: phases 0–7 done, plus wasmtime-style host functions, a dynamic `Val`
-API, and components that re-export their imports (see
+Status: phases 0–8 done, plus wasmtime-style host functions, a dynamic `Val`
+API, components that re-export their imports, stdin, and
+`wasi:http/outgoing-handler` (`fetch` in the browser; feature `wasi-http`) (see
 [docs/DESIGN.md](docs/DESIGN.md) for the architecture, roadmap, measurements
 and the remaining differences between backends).
 
@@ -33,4 +34,6 @@ CHROMEDRIVER=$(which chromedriver) cargo test --release --target wasm32-unknown-
 python tests/guests/build.py                  # rebuild guest fixtures (needs wasm32-wasip2; --big for the timing guest)
 CHROMEDRIVER=$(which chromedriver) cargo test --release --target wasm32-unknown-unknown --features compile-timing --test web_compile_timing
 python tests/guests/build.py --wac            # rebuild the wac compositions (needs `wac`, `wasm-tools`)
+cargo test --features wasi-http --test native_http   # wasi:http natively (add the feature to browser runs too)
+cargo bench --bench native                    # native benchmarks (criterion)
 ```

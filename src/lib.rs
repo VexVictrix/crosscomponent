@@ -38,13 +38,24 @@ pub use native::{
 };
 
 /// WASI preview 2 for the target's backend: `WasiCtx`, `WasiView` and
-/// `add_to_linker`.
+/// `add_to_linker`, plus `http::add_to_linker` with the `wasi-http` feature.
 pub mod wasi {
     #[cfg(target_arch = "wasm32")]
     pub use crate::web::wasi::{WasiCtx, WasiView, add_to_linker};
 
     #[cfg(not(target_arch = "wasm32"))]
     pub use crate::native::wasi::{WasiCtx, WasiView, add_to_linker};
+
+    /// `wasi:http/outgoing-handler`: `fetch` in the browser,
+    /// wasmtime-wasi-http natively.
+    #[cfg(feature = "wasi-http")]
+    pub mod http {
+        #[cfg(target_arch = "wasm32")]
+        pub use crate::web::wasi::http::add_to_linker;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        pub use crate::native::wasi::http::add_to_linker;
+    }
 }
 
 #[doc(hidden)]
