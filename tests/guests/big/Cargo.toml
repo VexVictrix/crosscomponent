@@ -5,7 +5,8 @@ edition = "2024"
 
 # Standalone: not part of the crosscomponent workspace.
 # A deliberately large guest (regex, serde_json, syn) for compile-time
-# measurements; see tests/web_compile_timing.rs.
+# measurements; see tests/web_compile_timing.rs. Not committed: build it
+# with `python tests/guests/build.py --big`.
 [workspace]
 
 [dependencies]

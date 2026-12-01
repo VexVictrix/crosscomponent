@@ -30,3 +30,12 @@ wasmtime = { version = "51", default-features = false, features = ["cranelift", 
 
 [dev-dependencies]
 wat = "1"
+
+[features]
+# Enables tests/web_compile_timing.rs, which needs the large fixture built by
+# `python tests/guests/build.py --big` (it isn't committed).
+compile-timing = []
+
+[[test]]
+name = "web_compile_timing"
+required-features = ["compile-timing"]

@@ -363,7 +363,7 @@ data implements `WasiView` (holding a `WasiCtx`) the following:
 - **Versions:** interfaces are defined at `@0.2.99`, so semver matching
   satisfies any 0.2.x import.
 - **Validated** with a real Rust std `wasm32-wasip2` binary
-  (`tests/guests/hello`, rebuilt by `tests/guests/build.sh`). It uses args,
+  (`tests/guests/hello`, rebuilt by `tests/guests/build.py`). It uses args,
   HashMap seeding through `wasi:random`, both clocks, stdout and stderr.
   Instantiate + link its 20 WASI imports + run takes ~1.9 ms with warm
   caches.
@@ -602,7 +602,8 @@ Chrome and Firefox.
     path: store each extracted core module in Cache Storage under a URL
     made from its hash and compile it with `compileStreaming`. Whether
     engines apply their code cache to such responses is unverified.
-  - **Where load time goes** (`tests/web_compile_timing.rs`, headless
+  - **Where load time goes** (`tests/web_compile_timing.rs`, behind the
+    `compile-timing` feature since its 1.8 MB fixture isn't committed; headless
     Chrome, desktop, ms, typical of 3 runs). `big` is a 1.8 MB release
     guest using regex, serde_json and syn (`tests/guests/big`):
 

@@ -1,1 +1,5 @@
 target/
+
+# Large guest for tests/web_compile_timing.rs; build with
+# `python tests/guests/build.py --big`.
+/tests/fixtures/big_wasip2.wasm

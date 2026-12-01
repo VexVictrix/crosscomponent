@@ -171,9 +171,7 @@ impl LinkPlan {
             .iter()
             .find(|e| e.interface.as_deref() == interface && e.name == name)
     }
-}
 
-impl LinkPlan {
     /// Decompose a component binary into a plan.
     pub fn from_component(bytes: &[u8]) -> Result<Self> {
         let features = wasmparser::WasmFeatures::default() | super::required_features();

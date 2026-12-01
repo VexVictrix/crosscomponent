@@ -26,5 +26,6 @@ println!("{}", greeter.api.call_greet(&mut store, person)?);
 cargo test                                   # native: ABI, linking rules, adapter codegen (executed via wasmtime)
 cargo build --target wasm32-unknown-unknown  # browser backend
 CHROMEDRIVER=$(which chromedriver) cargo test --release --target wasm32-unknown-unknown --tests
-tests/guests/build.sh                         # rebuild guest fixtures (needs wasm32-wasip2)
+python tests/guests/build.py                  # rebuild guest fixtures (needs wasm32-wasip2; --big for the timing guest)
+CHROMEDRIVER=$(which chromedriver) cargo test --release --target wasm32-unknown-unknown --features compile-timing --test web_compile_timing
 ```
