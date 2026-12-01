@@ -95,6 +95,24 @@ impl<T: 'static> LinkerInstance<'_, T> {
         Ok(self)
     }
 
+    /// Define an async host function. The closure runs synchronously with
+    /// the store's data and returns a `'static` future; while it's pending,
+    /// the calling guest is suspended (JSPI) and the event loop keeps going.
+    ///
+    /// Guests that may reach an async host function must be entered with
+    /// [`super::TypedFunc::call_async`]; a plain `call` traps on suspension.
+    pub fn func_wrap_async<P, R, F, Fut>(&mut self, name: &str, f: F) -> Result<&mut Self>
+    where
+        P: ValTypes + Lift,
+        R: ValTypes + Lower + 'static,
+        F: Fn(&mut T, P) -> Fut + 'static,
+        Fut: std::future::Future<Output = R> + 'static,
+    {
+        let def = Provider::Host(Rc::new(HostFuncDef::wrap_async(f)));
+        self.linker.insert(self.interface.as_deref(), name, def)?;
+        Ok(self)
+    }
+
     /// Define a resource type implemented by the host, identified by the Rust
     /// type `R` (used with [`super::Resource`] / [`super::Borrow`]).
     /// `dtor(data, rep)` runs when a guest drops its last own handle.
@@ -400,12 +418,30 @@ impl<T: 'static> Linker<T> {
                     (&def.params, &def.results),
                     &[],
                 )?;
-                let func_id = store.host.register(&def.call);
+                let (callee, dispatch) = match &def.kind {
+                    host_func::HostKind::Sync(call) => (
+                        CalleeAbi::Host {
+                            func_id: store.host.register(call),
+                        },
+                        store.funcref(
+                            host_func::cc_host_dispatch as *const () as usize,
+                            "dispatch",
+                        )?,
+                    ),
+                    host_func::HostKind::Async(call) => (
+                        CalleeAbi::HostAsync {
+                            func_id: store.host.register_async(call),
+                        },
+                        host_func::suspending_dispatch(),
+                    ),
+                };
+                let reenter =
+                    store.funcref(host_func::cc_reenter as *const () as usize, "reenter")?;
                 let module = adapt::generate(&AdapterSpec {
                     params: &imp.sig.params,
                     results: &imp.sig.results,
                     caller: CallerAbi::Flat,
-                    callee: CalleeAbi::Host { func_id },
+                    callee,
                     callee_post_return: false,
                     caller_encoding: imp.options.string_encoding,
                     callee_encoding: StringEncoding::Utf8,
@@ -414,10 +450,6 @@ impl<T: 'static> Linker<T> {
                     callee_table: host_func::HOST_TABLE,
                 })?;
                 let host_realloc = store.host_realloc()?;
-                let dispatch = store.funcref(
-                    host_func::cc_host_dispatch as *const () as usize,
-                    "dispatch",
-                )?;
                 let post = store.funcref(
                     host_func::cc_host_post_return as *const () as usize,
                     "post-return",
@@ -431,6 +463,7 @@ impl<T: 'static> Linker<T> {
                     AdapterImport::CalleeRealloc => Ok(host_realloc.clone()),
                     AdapterImport::CalleeFunc => Ok(dispatch.clone()),
                     AdapterImport::CalleePostReturn => Ok(post.clone()),
+                    AdapterImport::Reenter => Ok(reenter.clone()),
                     rt_imp => Ok(rt[&rt_imp].clone()),
                 })
             }

@@ -24,10 +24,23 @@ use crate::shared::typed::ValTypes;
 /// results' borrowed data alive until post-return.
 pub(crate) type HostCall<T> = dyn Fn(&mut T, u32, u32) -> Box<dyn Any>;
 
+/// Lowers an async host function's results once its future completes.
+pub(crate) type FinishFn = Box<dyn FnOnce(u32) -> Box<dyn Any>>;
+
+/// A type-erased async host function: lifts its args from `args`, then
+/// returns a future that yields a [`FinishFn`].
+pub(crate) type HostAsyncCall<T> =
+    dyn Fn(&mut T, u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = FinishFn>>>;
+
+pub(crate) enum HostKind<T> {
+    Sync(Rc<HostCall<T>>),
+    Async(Rc<HostAsyncCall<T>>),
+}
+
 pub(crate) struct HostFuncDef<T> {
     pub params: Vec<ValType>,
     pub results: Vec<ValType>,
-    pub call: Rc<HostCall<T>>,
+    pub kind: HostKind<T>,
 }
 
 impl<T: 'static> HostFuncDef<T> {
@@ -56,7 +69,44 @@ impl<T: 'static> HostFuncDef<T> {
         Self {
             params: P::val_types(),
             results: R::val_types(),
-            call: Rc::new(call),
+            kind: HostKind::Sync(Rc::new(call)),
+        }
+    }
+
+    /// An async host function. The closure runs synchronously with the
+    /// store's data and returns a `'static` future. While the future is
+    /// pending, the calling guest's stack is suspended (JSPI) and the
+    /// browser's event loop keeps running.
+    pub fn wrap_async<P, R, F, Fut>(f: F) -> Self
+    where
+        P: ValTypes + Lift,
+        R: ValTypes + Lower + 'static,
+        F: Fn(&mut T, P) -> Fut + 'static,
+        Fut: std::future::Future<Output = R> + 'static,
+    {
+        let call = move |data: &mut T, args: u32| {
+            // SAFETY: as in `wrap`.
+            let p = unsafe { P::load(args as *const u8) };
+            cc_host_realloc(args as i32, P::SIZE as i32, P::ALIGN as i32, 0);
+            let fut = f(data, p);
+            Box::pin(async move {
+                let r = fut.await;
+                Box::new(move |results: u32| -> Box<dyn Any> {
+                    let mut cx = LowerCx::default();
+                    unsafe { r.store(results as *mut u8, &mut cx) };
+                    Box::new(Pending {
+                        _value: Box::new((r, cx)),
+                        results,
+                        size: R::SIZE,
+                        align: R::ALIGN,
+                    })
+                }) as FinishFn
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = FinishFn>>>
+        };
+        Self {
+            params: P::val_types(),
+            results: R::val_types(),
+            kind: HostKind::Async(Rc::new(call)),
         }
     }
 }
@@ -81,11 +131,18 @@ pub(crate) trait Dispatch {
     fn post_return(&mut self, id: u32);
     fn resources(&mut self) -> *mut Resources;
     fn host_dtor(&mut self, id: u32, rep: u32);
+    fn start_async(
+        &mut self,
+        id: u32,
+        args: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = FinishFn>>>;
+    fn push_pending(&mut self, keep: Box<dyn Any>);
 }
 
 pub(crate) struct HostState<T> {
     pub data: T,
     pub funcs: Vec<Rc<HostCall<T>>>,
+    pub async_funcs: Vec<Rc<HostAsyncCall<T>>>,
     pending: Vec<Box<dyn Any>>,
     pub resources: Resources,
     host_dtors: Vec<Rc<dyn Fn(&mut T, u32)>>,
@@ -96,6 +153,7 @@ impl<T> HostState<T> {
         Self {
             data,
             funcs: Vec::new(),
+            async_funcs: Vec::new(),
             pending: Vec::new(),
             resources: Resources::new(),
             host_dtors: Vec::new(),
@@ -124,6 +182,14 @@ impl<T> HostState<T> {
         self.funcs.push(call.clone());
         self.funcs.len() as u32 - 1
     }
+
+    pub fn register_async(&mut self, call: &Rc<HostAsyncCall<T>>) -> u32 {
+        if let Some(i) = self.async_funcs.iter().position(|f| Rc::ptr_eq(f, call)) {
+            return i as u32;
+        }
+        self.async_funcs.push(call.clone());
+        self.async_funcs.len() as u32 - 1
+    }
 }
 
 impl<T> Dispatch for HostState<T> {
@@ -141,6 +207,17 @@ impl<T> Dispatch for HostState<T> {
     fn host_dtor(&mut self, id: u32, rep: u32) {
         let f = self.host_dtors[id as usize].clone();
         f(&mut self.data, rep);
+    }
+    fn start_async(
+        &mut self,
+        id: u32,
+        args: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = FinishFn>>> {
+        let f = self.async_funcs[id as usize].clone();
+        f(&mut self.data, args)
+    }
+    fn push_pending(&mut self, keep: Box<dyn Any>) {
+        self.pending.push(keep);
     }
 }
 
@@ -510,4 +587,69 @@ pub(crate) fn register_stub(name: &str) -> u32 {
 pub extern "C" fn cc_stub_called(id: i32) {
     let name = STUB_NAMES.with_borrow(|v| v.get(id as usize).cloned().unwrap_or_default());
     web_sys::console::error_1(&format!("crosscomponent: called stubbed import `{name}`").into());
+}
+
+// ---------------------------------------------------------------------------
+// Async host calls (JSPI)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Stores with an async host call in flight, by token.
+    static TOKENS: std::cell::RefCell<Vec<Option<*mut dyn Dispatch>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static SUSPENDING: std::cell::OnceCell<wasm_bindgen::JsValue> = const { std::cell::OnceCell::new() };
+}
+
+fn take_token(ptr: *mut dyn Dispatch) -> u32 {
+    TOKENS.with_borrow_mut(|t| match t.iter().position(Option::is_none) {
+        Some(i) => {
+            t[i] = Some(ptr);
+            i as u32
+        }
+        None => {
+            t.push(Some(ptr));
+            t.len() as u32 - 1
+        }
+    })
+}
+
+/// Called by an adapter right after an async host call resumes: make that
+/// call's store current again (other stores may have run meanwhile).
+pub extern "C" fn cc_reenter(token: i32) {
+    let ptr = TOKENS.with_borrow_mut(|t| t[token as usize].take().expect("stale async token"));
+    CURRENT.set(Some(ptr));
+}
+
+/// The JSPI `Suspending` import every async host adapter calls:
+/// `(func_id, args_ptr, results_ptr) -> token`. One per thread; it finds the
+/// store through the thread-local pointer, like the sync dispatcher.
+pub(crate) fn suspending_dispatch() -> wasm_bindgen::JsValue {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::Closure;
+    SUSPENDING.with(|cell| {
+        cell.get_or_init(|| {
+            let f = Closure::<dyn Fn(i32, i32, i32) -> js_sys::Promise>::new(
+                |id: i32, args: i32, results: i32| {
+                    let ptr = current();
+                    let token = take_token(ptr);
+                    // SAFETY: the store is exclusively borrowed by the
+                    // `call_async` future driving this guest call.
+                    let fut = unsafe { (*ptr).start_async(id as u32, args as u32) };
+                    wasm_bindgen_futures::future_to_promise(async move {
+                        let finish = fut.await;
+                        // Lowering may touch resources, so enter the store.
+                        let prev = CURRENT.replace(Some(ptr));
+                        let keep = finish(results as u32);
+                        unsafe { (*ptr).push_pending(keep) };
+                        CURRENT.set(prev);
+                        Ok(wasm_bindgen::JsValue::from(token))
+                    })
+                },
+            );
+            let s = js_sys::WebAssembly::Suspending::new(f.as_ref().unchecked_ref());
+            f.forget();
+            s.into()
+        })
+        .clone()
+    })
 }

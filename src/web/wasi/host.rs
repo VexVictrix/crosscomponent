@@ -20,6 +20,9 @@ pub struct WasiCtx {
     pub capture: Option<Vec<u8>>,
     line: [Vec<u8>; 2],
     errors: Vec<Option<String>>,
+    /// Pollable slots: `Some(None)` is always ready, `Some(Some(t))` is ready
+    /// at monotonic time `t` (ms), `None` is free.
+    pollables: Vec<Option<Option<f64>>>,
 }
 
 impl WasiCtx {
@@ -51,6 +54,26 @@ impl WasiCtx {
             let rest = self.line[i].split_off(nl + 1);
             let line = std::mem::replace(&mut self.line[i], rest);
             log(stream, &line[..line.len() - 1]);
+        }
+    }
+
+    fn new_pollable(&mut self, deadline: Option<f64>) -> Resource<Pollable> {
+        let slot = match self.pollables.iter().position(Option::is_none) {
+            Some(i) => i,
+            None => {
+                self.pollables.push(None);
+                self.pollables.len() - 1
+            }
+        };
+        self.pollables[slot] = Some(deadline);
+        Resource::new_own(slot as u32)
+    }
+
+    /// Milliseconds until pollable `rep` is ready (0 if it already is).
+    fn wait_ms(&self, rep: u32) -> f64 {
+        match self.pollables.get(rep as usize).copied().flatten() {
+            Some(Some(deadline)) => (deadline - now_ms()).max(0.0),
+            _ => 0.0,
         }
     }
 
@@ -129,6 +152,22 @@ fn now_ms() -> f64 {
     web_sys::window()
         .and_then(|w| w.performance())
         .map_or_else(js_sys::Date::now, |p| p.now())
+}
+
+/// Resolve after `ms` milliseconds, without blocking the event loop.
+async fn sleep_ms(ms: f64) {
+    if ms <= 0.0 {
+        return;
+    }
+    let p = js_sys::Promise::new(&mut |resolve, _| {
+        // `setTimeout` exists on both window and worker globals.
+        let global = js_sys::global();
+        if let Ok(f) = js_sys::Reflect::get(&global, &"setTimeout".into()) {
+            let f: js_sys::Function = f.into();
+            let _ = f.call2(&global, &resolve, &wasm_bindgen::JsValue::from(ms));
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(p).await;
 }
 
 fn random_bytes(n: usize) -> Vec<u8> {
@@ -230,18 +269,37 @@ pub fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> Result<()> {
 
     linker
         .instance(&iface("io/poll"))?
-        .resource::<Pollable>("pollable", |_, _| {})?
+        // Pollables really wait: `block` and `poll` are async host
+        // functions, so a guest blocking on a timer (e.g. Rust's
+        // `thread::sleep`) suspends via JSPI and the browser keeps running.
+        .resource::<Pollable>("pollable", |t: &mut T, rep| {
+            if let Some(p) = t.wasi().pollables.get_mut(rep as usize) {
+                *p = None;
+            }
+        })?
         .func_wrap(
             "[method]pollable.ready",
-            |_: &mut T, (_p,): (Borrow<Pollable>,)| (true,),
+            |t: &mut T, (p,): (Borrow<Pollable>,)| (t.wasi().wait_ms(p.rep()) == 0.0,),
         )?
-        .func_wrap(
+        .func_wrap_async(
             "[method]pollable.block",
-            |_: &mut T, (_p,): (Borrow<Pollable>,)| (),
+            |t: &mut T, (p,): (Borrow<Pollable>,)| {
+                let ms = t.wasi().wait_ms(p.rep());
+                async move { sleep_ms(ms).await }
+            },
         )?
-        .func_wrap("poll", |_: &mut T, (ps,): (Vec<Borrow<Pollable>>,)| {
-            // Everything is always ready.
-            ((0..ps.len() as u32).collect::<Vec<u32>>(),)
+        .func_wrap_async("poll", |t: &mut T, (ps,): (Vec<Borrow<Pollable>>,)| {
+            let waits: Vec<f64> = ps.iter().map(|p| t.wasi().wait_ms(p.rep())).collect();
+            async move {
+                let soonest = waits.iter().copied().fold(f64::INFINITY, f64::min);
+                if soonest.is_finite() {
+                    sleep_ms(soonest).await;
+                }
+                let ready: Vec<u32> = (0..waits.len() as u32)
+                    .filter(|&i| waits[i as usize] <= soonest)
+                    .collect();
+                (ready,)
+            }
         })?;
 
     type Out = std::result::Result<(), StreamError>;
@@ -277,7 +335,7 @@ pub fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> Result<()> {
         )?
         .func_wrap(
             "[method]output-stream.subscribe",
-            |_: &mut T, (_s,): (Borrow<OutputStream>,)| (Resource::<Pollable>::new_own(0),),
+            |t: &mut T, (_s,): (Borrow<OutputStream>,)| (t.wasi().new_pollable(None),),
         )?
         .func_wrap(
             "[method]input-stream.read",
@@ -293,18 +351,18 @@ pub fn add_to_linker<T: WasiView>(linker: &mut Linker<T>) -> Result<()> {
         )?
         .func_wrap(
             "[method]input-stream.subscribe",
-            |_: &mut T, (_s,): (Borrow<InputStream>,)| (Resource::<Pollable>::new_own(0),),
+            |t: &mut T, (_s,): (Borrow<InputStream>,)| (t.wasi().new_pollable(None),),
         )?;
 
     linker
         .instance(&iface("clocks/monotonic-clock"))?
         .func_wrap("now", |_: &mut T, (): ()| ((now_ms() * 1e6) as u64,))?
         .func_wrap("resolution", |_: &mut T, (): ()| (1_000u64,))?
-        .func_wrap("subscribe-instant", |_: &mut T, (_at,): (u64,)| {
-            (Resource::<Pollable>::new_own(0),)
+        .func_wrap("subscribe-instant", |t: &mut T, (at,): (u64,)| {
+            (t.wasi().new_pollable(Some(at as f64 / 1e6)),)
         })?
-        .func_wrap("subscribe-duration", |_: &mut T, (_d,): (u64,)| {
-            (Resource::<Pollable>::new_own(0),)
+        .func_wrap("subscribe-duration", |t: &mut T, (d,): (u64,)| {
+            (t.wasi().new_pollable(Some(now_ms() + d as f64 / 1e6)),)
         })?;
     linker
         .instance(&iface("clocks/wall-clock"))?

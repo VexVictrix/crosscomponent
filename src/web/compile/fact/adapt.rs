@@ -51,6 +51,12 @@ pub enum CalleeAbi {
     /// Args and results are canonical-layout tuples in host memory
     /// (memory 1), allocated with `CalleeRealloc` (the host allocator).
     Host { func_id: u32 },
+    /// An *async* Rust host function, reached through a JSPI `Suspending`
+    /// import `CalleeFunc: (func_id, args_ptr, results_ptr) -> token`. The
+    /// guest's stack suspends until the host future completes. On resumption
+    /// the adapter calls `Reenter(token)` to make that store current again
+    /// before touching any host state.
+    HostAsync { func_id: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -88,15 +94,19 @@ pub enum AdapterImport {
     /// `() -> ()`: open / close a call scope that tracks lent borrows.
     CallEnter,
     CallExit,
+    /// `(token) -> ()`: after an async host call resumes, restore its store.
+    Reenter,
 }
 
 impl AdapterImport {
     pub fn module(self) -> &'static str {
         match self {
             Self::CallerMemory | Self::CallerRealloc => "caller",
-            Self::ResourceTransfer | Self::ResourceBorrow | Self::CallEnter | Self::CallExit => {
-                "rt"
-            }
+            Self::ResourceTransfer
+            | Self::ResourceBorrow
+            | Self::CallEnter
+            | Self::CallExit
+            | Self::Reenter => "rt",
             _ => "callee",
         }
     }
@@ -110,6 +120,7 @@ impl AdapterImport {
             Self::ResourceBorrow => "borrow",
             Self::CallEnter => "enter",
             Self::CallExit => "exit",
+            Self::Reenter => "reenter",
         }
     }
 }
@@ -1091,7 +1102,11 @@ pub fn generate(spec: &AdapterSpec) -> Result<AdapterModule> {
     let params_tuple = ValType::Record(spec.params.to_vec());
     let results_tuple = ValType::Record(spec.results.to_vec());
 
-    let host_callee = matches!(spec.callee, CalleeAbi::Host { .. });
+    let host_callee = matches!(
+        spec.callee,
+        CalleeAbi::Host { .. } | CalleeAbi::HostAsync { .. }
+    );
+    let host_async = matches!(spec.callee, CalleeAbi::HostAsync { .. });
     if host_callee && spec.caller == CallerAbi::Memory {
         return Err(Error::InvalidComponent(
             "host-to-host calls need no adapter".into(),
@@ -1142,6 +1157,9 @@ pub fn generate(spec: &AdapterSpec) -> Result<AdapterModule> {
             AdapterImport::CallExit,
         ]);
     }
+    if host_async {
+        func_imports.push(AdapterImport::Reenter);
+    }
     let fidx = |k: AdapterImport| func_imports.iter().position(|&x| x == k).unwrap() as u32;
     imports.extend(&func_imports);
 
@@ -1175,6 +1193,9 @@ pub fn generate(spec: &AdapterSpec) -> Result<AdapterModule> {
                     page_size_log2: None,
                 })
             }
+            AdapterImport::CalleeFunc if host_async => {
+                EntityType::Function(ty(vec![CoreType::I32; 3], vec![CoreType::I32]))
+            }
             AdapterImport::CalleeFunc if host_callee => {
                 EntityType::Function(ty(vec![CoreType::I32; 3], vec![]))
             }
@@ -1193,6 +1214,7 @@ pub fn generate(spec: &AdapterSpec) -> Result<AdapterModule> {
             AdapterImport::ResourceTransfer | AdapterImport::ResourceBorrow => {
                 EntityType::Function(ty(vec![CoreType::I32; 4], vec![CoreType::I32]))
             }
+            AdapterImport::Reenter => EntityType::Function(ty(vec![CoreType::I32], vec![])),
             AdapterImport::CallEnter | AdapterImport::CallExit => {
                 EntityType::Function(ty(vec![], vec![]))
             }
@@ -1246,7 +1268,7 @@ pub fn generate(spec: &AdapterSpec) -> Result<AdapterModule> {
         dst_table: spec.caller_table,
     };
 
-    if let CalleeAbi::Host { func_id } = spec.callee {
+    if let CalleeAbi::Host { func_id } | CalleeAbi::HostAsync { func_id } = spec.callee {
         host_callee_body(
             &mut g,
             spec,
@@ -1258,6 +1280,7 @@ pub fn generate(spec: &AdapterSpec) -> Result<AdapterModule> {
             func_id,
             fidx(AdapterImport::CalleeFunc),
             fidx(AdapterImport::CalleePostReturn),
+            host_async.then(|| fidx(AdapterImport::Reenter)),
         )?;
     } else {
         // 1. Parameters.
@@ -1407,6 +1430,7 @@ fn host_callee_body(
     func_id: u32,
     dispatch: u32,
     post_return: u32,
+    reenter: Option<u32>,
 ) -> Result<()> {
     debug_assert_eq!(spec.caller, CallerAbi::Flat);
     // Args tuple in host memory.
@@ -1447,6 +1471,10 @@ fn host_callee_body(
     g.e(I::LocalGet(args));
     g.e(I::LocalGet(results));
     g.e(I::Call(dispatch));
+    if let Some(reenter) = reenter {
+        // The suspending dispatcher returned a token for this call's store.
+        g.e(I::Call(reenter));
+    }
 
     if lower_sig.results_indirect {
         let retptr = lower_sig.params.len() as u32 - 1;

@@ -34,6 +34,15 @@ use crate::web::compile::fact::{CalleeOptions, LinkStrategy, choose_strategy};
 use host_abi::{Lift, Lower, LowerCx, Scratch};
 use host_func::HostState;
 
+/// A guest trap (or a host panic inside the guest call) as an error.
+fn trap_error(e: JsValue) -> Error {
+    let msg = e
+        .dyn_ref::<js_sys::Error>()
+        .map(|e| String::from(e.message()))
+        .unwrap_or_else(|| format!("{e:?}"));
+    Error::Trap(msg)
+}
+
 fn js_err(context: &str, e: JsValue) -> Error {
     Error::Trap(format!("{context}: {e:?}"))
 }
@@ -502,8 +511,10 @@ impl Instance {
             .table
             .insert(&func)
             .map_err(|e| js_err("table insert", e))?;
+        let promising = WebAssembly::promising(func.unchecked_ref());
         Ok(TypedFunc {
             table_index,
+            promising,
             _marker: PhantomData,
         })
     }
@@ -559,6 +570,8 @@ impl Instance {
 /// adapter with the fixed signature `(args_ptr, results_ptr)`.
 pub struct TypedFunc<P, R> {
     table_index: u32,
+    /// `WebAssembly.promising(adapter)`, for `call_async`.
+    promising: js_sys::Function,
     _marker: PhantomData<fn(P) -> R>,
 }
 
@@ -583,8 +596,38 @@ impl<P: Lower, R: Lift> TypedFunc<P, R> {
         }
     }
 
+    /// Call through `WebAssembly.promising`, so the guest may suspend on
+    /// async host functions (JSPI) while the event loop keeps running.
+    ///
+    /// Guest traps come back as `Err(Error::Trap)` instead of unwinding
+    /// through Rust. That makes this the safe entry point for untrusted
+    /// guests, at the cost of a JS boundary and a promise per call (use
+    /// [`Self::call`] on hot paths that never suspend).
     pub async fn call_async<T: 'static>(&self, store: &mut Store<T>, params: P) -> Result<R> {
-        self.call(store, params)
+        let _entered = host_func::enter(&mut store.host);
+        let mut cx = LowerCx::default();
+        // Heap buffers: they must outlive suspension points.
+        let mut args = vec![0u64; (P::SIZE as usize).div_ceil(8).max(1)];
+        let mut res = vec![0u64; (R::SIZE as usize).div_ceil(8).max(1)];
+        let (a, r) = (args.as_mut_ptr() as *mut u8, res.as_mut_ptr() as *mut u8);
+        // SAFETY: as in `call`; `params`, `cx` and both buffers live until
+        // the promise settles.
+        unsafe { params.store(a, &mut cx) };
+        let promise = self
+            .promising
+            .call2(
+                &JsValue::NULL,
+                &JsValue::from(a as u32),
+                &JsValue::from(r as u32),
+            )
+            .map_err(trap_error)?;
+        let settled = JsFuture::from(js_sys::Promise::from(promise)).await;
+        // Other stores may have run while we were suspended.
+        let _again = host_func::enter(&mut store.host);
+        settled.map_err(trap_error)?;
+        drop(cx);
+        drop(params);
+        Ok(unsafe { R::load(r) })
     }
 }
 

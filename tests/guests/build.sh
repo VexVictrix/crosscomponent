@@ -3,6 +3,8 @@
 # Requires: rustup target add wasm32-wasip2
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-(cd "$here/hello" && cargo build --release --target wasm32-wasip2)
-cp "$here/hello/target/wasm32-wasip2/release/hello.wasm" "$here/../fixtures/hello_wasip2.wasm"
-echo "wrote tests/fixtures/hello_wasip2.wasm"
+for g in hello sleeper; do
+  (cd "$here/$g" && cargo build --release --target wasm32-wasip2)
+  cp "$here/$g/target/wasm32-wasip2/release/$g.wasm" "$here/../fixtures/${g}_wasip2.wasm"
+  echo "wrote tests/fixtures/${g}_wasip2.wasm"
+done

@@ -541,6 +541,28 @@ Chrome and Firefox.
 **Phase 5 — p2 async via JSPI**
 - `wasi:io/poll` pollables, async host functions that suspend the guest
   through JSPI, `call_async`.
+- **Status: done.**
+  - **Async host functions:**
+    `linker.instance(..)?.func_wrap_async(name, |data, params| async { .. })`.
+    The closure runs synchronously with `&mut T` and returns a `'static`
+    future.
+    - The adapter mode `CalleeAbi::HostAsync` calls a JSPI `Suspending`
+      import, one per thread, created from a wasm-bindgen closure.
+    - That import starts the future and returns a promise resolving to a
+      token. When the guest resumes, the adapter calls
+      `cc_reenter(token)`, so the right store is current again even if other
+      stores ran meanwhile. A test runs two stores suspended at once.
+    - JS appears only on this path: the `Suspending` wrapper and the
+      promise. Sync calls stay wasm → wasm.
+  - **`TypedFunc::call_async`** goes through `WebAssembly.promising(adapter)`.
+    The guest may suspend, and **traps come back as `Err(Error::Trap)`**, so
+    the store stays usable. Cost: ~4.3 µs per call (a JS boundary plus a
+    promise), against ~50 ns for `call`. Use `call` on hot paths that never
+    suspend. A plain `call` that hits a suspension traps.
+  - **WASI:** pollables carry deadlines. `pollable.block` and `poll` are
+    async host functions that sleep with `setTimeout`. A real Rust
+    `thread::sleep` (`tests/guests/sleeper`) sleeps 3 × 25 ms while the page
+    keeps running (the test counts event-loop turns during the call).
 
 **Later — p3 async** (deferred)
 - Callback lifts, the canon async builtins, futures, and streams with direct
