@@ -20,6 +20,7 @@ use std::rc::Rc;
 use super::Store;
 use super::context::StoreContextMut;
 use super::host_abi::{Lift, Lower, LowerCx, cc_host_realloc};
+use super::values::{FuncCodec, Val};
 use crate::shared::abi::ValType;
 use crate::shared::error::{Error, Result};
 use crate::shared::typed::ValTypes;
@@ -31,7 +32,8 @@ use crate::web::compile::fact::adapt::CalleeAbi;
 pub(crate) type HostCall<T> = dyn Fn(StoreContextMut<'_, T>, u32, u32) -> Result<Box<dyn Any>>;
 
 /// Lowers an async host function's results once its future completes.
-pub(crate) type FinishFn = Box<dyn FnOnce(u32) -> Box<dyn Any>>;
+/// It fails if a result value doesn't match its type (dynamic functions).
+pub(crate) type FinishFn = Box<dyn FnOnce(u32) -> Result<Box<dyn Any>>>;
 
 type LocalFuture<'a, X> = Pin<Box<dyn Future<Output = X> + 'a>>;
 
@@ -42,9 +44,23 @@ type LocalFuture<'a, X> = Pin<Box<dyn Future<Output = X> + 'a>>;
 pub(crate) type HostAsyncCall<T> =
     dyn Fn(*mut Store<T>, u32) -> LocalFuture<'static, Result<FinishFn>>;
 
+/// A host function on [`Val`]s, typed by whatever imports it.
+pub(crate) type DynCall<T> = dyn Fn(StoreContextMut<'_, T>, &[Val], &mut [Val]) -> Result<()>;
+
+/// An async host function on [`Val`]s.
+pub(crate) type DynAsyncCall<T> = dyn for<'a> Fn(
+    StoreContextMut<'a, T>,
+    &'a [Val],
+    &'a mut [Val],
+) -> Box<dyn Future<Output = Result<()>> + 'a>;
+
 pub(crate) enum HostKind<T> {
     Sync(Rc<HostCall<T>>),
     Async(Rc<HostAsyncCall<T>>),
+    /// Untyped until linked: [`HostFuncDef::for_import`] makes a typed
+    /// `Sync`/`Async` definition for each import it satisfies.
+    Dynamic(Rc<DynCall<T>>),
+    DynamicAsync(Rc<DynAsyncCall<T>>),
 }
 
 pub(crate) struct HostFuncDef<T> {
@@ -125,7 +141,7 @@ impl<T: 'static> HostFuncDef<T> {
             let fut = Box::into_pin(f(cx, p));
             Box::pin(async move {
                 let r = fut.await?;
-                Ok(Box::new(move |results: u32| finish(r, results)) as FinishFn)
+                Ok(Box::new(move |results: u32| Ok(finish(r, results))) as FinishFn)
             }) as LocalFuture<'static, Result<FinishFn>>
         };
         Self {
@@ -134,6 +150,97 @@ impl<T: 'static> HostFuncDef<T> {
             kind: HostKind::Async(Rc::new(call)),
         }
     }
+}
+
+impl<T: 'static> HostFuncDef<T> {
+    /// Whether this definition takes its type from the import it satisfies.
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self.kind, HostKind::Dynamic(_) | HostKind::DynamicAsync(_))
+    }
+
+    /// A dynamic definition, made concrete for an import of type `ty`.
+    pub fn for_import(&self, ty: &crate::shared::types::FuncType) -> Self {
+        let codec = Rc::new(FuncCodec::new(ty));
+        let params = ty.param_types().map(|t| t.val_type()).collect();
+        let results = ty.results.iter().map(|t| t.val_type()).collect();
+        let kind = match &self.kind {
+            HostKind::Dynamic(f) => {
+                let f = f.clone();
+                let call = move |cx: StoreContextMut<'_, T>, args: u32, results: u32| {
+                    let params = unsafe { take_vals(&codec, args) };
+                    let mut out = placeholders(codec.results.len());
+                    let done = f(cx, &params, &mut out)
+                        .and_then(|()| unsafe { finish_vals(&codec, out, results) });
+                    if done.is_err() {
+                        free_buffer(results, codec.results_layout);
+                    }
+                    done
+                };
+                HostKind::Sync(Rc::new(call) as Rc<HostCall<T>>)
+            }
+            HostKind::DynamicAsync(f) => {
+                let f = f.clone();
+                let call = move |store: *mut Store<T>, args: u32| {
+                    let params = unsafe { take_vals(&codec, args) };
+                    // SAFETY: see `Dispatch::start_async`.
+                    let cx = StoreContextMut(unsafe { &mut *store });
+                    let (f, codec) = (f.clone(), codec.clone());
+                    Box::pin(async move {
+                        let mut out = placeholders(codec.results.len());
+                        Box::into_pin(f(cx, &params, &mut out)).await?;
+                        drop(params);
+                        Ok(Box::new(move |results: u32| unsafe {
+                            finish_vals(&codec, out, results)
+                        }) as FinishFn)
+                    }) as LocalFuture<'static, Result<FinishFn>>
+                };
+                HostKind::Async(Rc::new(call) as Rc<HostAsyncCall<T>>)
+            }
+            _ => unreachable!("for_import on a typed host function"),
+        };
+        Self {
+            params,
+            results,
+            kind,
+        }
+    }
+}
+
+fn placeholders(n: usize) -> Vec<Val> {
+    (0..n).map(|_| Val::Bool(false)).collect()
+}
+
+fn free_buffer(ptr: u32, (size, align): (u32, u32)) {
+    cc_host_realloc(ptr as i32, size as i32, align as i32, 0);
+}
+
+/// Lift the params tuple at `args` and free its buffer.
+///
+/// # Safety
+/// As for [`take_args`], with `codec`'s params shape.
+unsafe fn take_vals(codec: &FuncCodec, args: u32) -> Vec<Val> {
+    let mut v = placeholders(codec.params.len());
+    unsafe { FuncCodec::load(&codec.params, args as *const u8, &mut v) };
+    free_buffer(args, codec.params_layout);
+    v
+}
+
+/// Lower result values into the adapter's buffer, keeping them alive until
+/// post-return. A value of the wrong type is an error (the guest traps;
+/// the caller frees the buffer).
+///
+/// # Safety
+/// The adapter allocated the results tuple at `results`.
+unsafe fn finish_vals(codec: &FuncCodec, out: Vec<Val>, results: u32) -> Result<Box<dyn Any>> {
+    let mut cx = LowerCx::default();
+    unsafe { FuncCodec::store(&codec.results, &out, results as *mut u8, &mut cx)? };
+    let (size, align) = codec.results_layout;
+    Ok(Box::new(Pending {
+        _value: Box::new((out, cx)),
+        results,
+        size,
+        align,
+    }))
 }
 
 impl<T> HostFuncDef<T> {
@@ -271,6 +378,9 @@ impl<T> HostState<T> {
                     self.async_funcs.len() as u32 - 1
                 });
                 CalleeAbi::HostAsync { func_id }
+            }
+            HostKind::Dynamic(_) | HostKind::DynamicAsync(_) => {
+                unreachable!("dynamic host functions are made concrete per import")
             }
         }
     }
@@ -496,6 +606,9 @@ pub(crate) struct Resources {
     frames: Vec<Vec<Lent>>,
     /// Host resource types by Rust type.
     host_types: std::collections::HashMap<std::any::TypeId, u32>,
+    /// Per instance using wasmtime's fused adapters: its resource tables
+    /// (plan indices) → (handle table, resource type).
+    adapter_maps: Vec<(Vec<u32>, Vec<u32>)>,
 }
 
 impl Resources {
@@ -517,6 +630,16 @@ impl Resources {
     }
     pub fn set_dtor(&mut self, ty: u32, dtor: u32) {
         self.types[ty as usize].dtor = Some(Dtor::Guest(dtor));
+    }
+
+    pub fn add_adapter_map(&mut self, tables: Vec<u32>, types: Vec<u32>) -> u32 {
+        self.adapter_maps.push((tables, types));
+        self.adapter_maps.len() as u32 - 1
+    }
+
+    fn adapter_table(&self, map: u32, idx: u32) -> (u32, u32) {
+        let (t, ty) = &self.adapter_maps[map as usize];
+        (t[idx as usize], ty[idx as usize])
     }
 
     pub fn host_type_of(&self, t: std::any::TypeId) -> Option<u32> {
@@ -696,6 +819,40 @@ pub extern "C" fn cc_resource_borrow(from: i32, to: i32, ty: i32, handle: i32) -
     unsafe { (*resources()).borrow(from as u32, to as u32, ty as u32, handle as u32) as i32 }
 }
 
+// Hooks for wasmtime's fused adapters (calls between nested components),
+// mapped onto the same handle tables.
+
+pub extern "C" fn cc_adapter_transfer_own(map: i32, handle: i32, src: i32, dst: i32) -> i32 {
+    let r = unsafe { &mut *resources() };
+    let (from, ty) = r.adapter_table(map as u32, src as u32);
+    let (to, _) = r.adapter_table(map as u32, dst as u32);
+    r.transfer(from, to, ty, handle as u32) as i32
+}
+
+pub extern "C" fn cc_adapter_transfer_borrow(map: i32, handle: i32, src: i32, dst: i32) -> i32 {
+    let r = unsafe { &mut *resources() };
+    let (from, ty) = r.adapter_table(map as u32, src as u32);
+    let (to, _) = r.adapter_table(map as u32, dst as u32);
+    r.borrow(from, to, ty, handle as u32) as i32
+}
+
+/// A borrow lent to the instance that implements the resource: its rep.
+pub extern "C" fn cc_adapter_borrow_to_owner(map: i32, handle: i32, src: i32) -> i32 {
+    let r = unsafe { &mut *resources() };
+    let (from, ty) = r.adapter_table(map as u32, src as u32);
+    let home = r.types[ty as usize].home_table;
+    r.borrow(from, home, ty, handle as u32) as i32
+}
+
+/// No limit on the string bytes an adapter copies.
+pub extern "C" fn cc_adapter_hostcall_fuel() -> i64 {
+    i64::MAX
+}
+
+pub extern "C" fn cc_adapter_enter(_callee_async: i32, _callee_instance: i32) {
+    cc_call_enter()
+}
+
 pub extern "C" fn cc_call_enter() {
     unsafe { (*resources()).frames.push(Vec::new()) }
 }
@@ -793,7 +950,7 @@ pub(crate) fn suspending_dispatch() -> wasm_bindgen::JsValue {
                         let done = fut.await;
                         // Lowering may touch resources, so enter the store.
                         let prev = CURRENT.replace(Some(ptr));
-                        let done = done.map(|finish| finish(results as u32));
+                        let done = done.and_then(|finish| finish(results as u32));
                         let status =
                             unsafe { (*ptr).finish_async(id as u32, done, results as u32, was) };
                         CURRENT.set(prev);

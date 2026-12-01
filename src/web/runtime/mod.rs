@@ -12,10 +12,13 @@ mod linker;
 mod resource;
 pub mod table;
 pub mod typed;
+mod values;
 
+pub use crate::shared::types::{FuncType, Type};
 pub use context::{AsContext, AsContextMut, StoreContext, StoreContextMut};
 pub use linker::{Linker, LinkerInstance};
 pub use resource::{Borrow, BorrowAny, Resource, ResourceAny};
+pub use values::Val;
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -97,6 +100,12 @@ struct InstanceData {
     plan: Rc<LinkPlan>,
     /// `exports` object of each runtime core instance, in plan order.
     core_exports: Vec<Object>,
+    /// Each lowered import as linked (see [`core_source`]).
+    lowered: Vec<Option<JsValue>>,
+    /// Re-exported imports, resolved when instantiated: for the linker
+    /// (`linker::Forwards<T>`, type-erased) and for export lookup.
+    forwards: Box<dyn std::any::Any>,
+    reexported: Vec<Reexported>,
     /// Store handle-table id of each (sub)component instance.
     tables: Vec<u32>,
     /// Store resource-type id of each of the plan's resource tables
@@ -210,6 +219,25 @@ impl Component {
         &self.plan
     }
 
+    /// The component's exported functions, named as
+    /// [`Instance::get_func`] accepts them, with their types. Re-exported
+    /// imports aren't included (their types come from whatever satisfies
+    /// the import); [`Instance::exports`] lists them once instantiated.
+    pub fn exports(&self) -> Vec<(String, FuncType)> {
+        export_list(&self.plan)
+    }
+
+    /// The functions the component imports and calls: `(interface or
+    /// root name, function path, type)`. A root-level function import has an
+    /// empty path.
+    pub fn imports(&self) -> Vec<(String, String, FuncType)> {
+        self.plan
+            .lowered_imports
+            .iter()
+            .map(|i| (i.import.clone(), i.func.clone(), i.ty.clone()))
+            .collect()
+    }
+
     async fn modules(&self) -> Result<Vec<WebAssembly::Module>> {
         if let Some(m) = self.compiled.borrow().as_ref() {
             return Ok(m.clone());
@@ -244,12 +272,25 @@ fn core_item(core_exports: &[Object], item: &CoreItem) -> Result<JsValue> {
     Reflect::get(obj, &field_key(&item.name)).map_err(|e| js_err("export lookup", e))
 }
 
-fn core_source(core_exports: &[Object], src: &CoreSource) -> Result<JsValue> {
+/// `lowered[k]` is lowered import `k` as linked into this instance (`None`
+/// until linked): a component may lift a lowered import as its own export.
+fn core_source(
+    core_exports: &[Object],
+    lowered: &[Option<JsValue>],
+    src: &CoreSource,
+) -> Result<JsValue> {
     match src {
         CoreSource::Export(item) => core_item(core_exports, item),
-        CoreSource::Lowered(_) => Err(Error::Unimplemented("re-exported imports")),
+        CoreSource::Lowered(k) => {
+            lowered.get(*k as usize).cloned().flatten().ok_or_else(|| {
+                Error::InvalidComponent(format!("lowered import {k} not linked yet"))
+            })
+        }
         CoreSource::Builtin(b) => Err(Error::InvalidComponent(format!(
             "canon built-in {b:?} used outside instantiation"
+        ))),
+        CoreSource::InstanceFlags(i) => Err(Error::InvalidComponent(format!(
+            "instance flags {i} used outside instantiation"
         ))),
         CoreSource::Unsupported(what) => {
             Err(Error::Unimplemented(leak(format!("canon builtin {what}"))))
@@ -262,6 +303,7 @@ fn core_source(core_exports: &[Object], src: &CoreSource) -> Result<JsValue> {
 fn guest_memory(
     plan: &LinkPlan,
     core_exports: &[Object],
+    lowered: &[Option<JsValue>],
     options: &crate::web::compile::decompose::CanonOptions,
     who: &str,
 ) -> Result<(Option<JsValue>, Option<JsValue>)> {
@@ -271,7 +313,7 @@ fn guest_memory(
         .transpose()?;
     let realloc = options
         .realloc
-        .map(|r| core_source(core_exports, &plan.reallocs[r as usize]))
+        .map(|r| core_source(core_exports, lowered, &plan.reallocs[r as usize]))
         .transpose()?;
     let _ = who;
     Ok((memory, realloc))
@@ -412,37 +454,74 @@ fn check_sig(
     Ok(())
 }
 
+/// A re-exported import, as the instance's export lookup sees it.
+struct Reexported {
+    interface: Option<String>,
+    name: String,
+    /// The export it forwards to, or `None` for a host function.
+    target: Option<(u32, usize)>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Instance {
     id: u32,
 }
 
-impl InstanceData {
-    fn export(&self, name: &str) -> Result<(usize, &ExportFunc)> {
-        let (iface, func) = match name.split_once('#') {
-            Some((i, f)) => (Some(i), f),
-            None => (None, name),
-        };
-        self.plan
+fn split_name(name: &str) -> (Option<&str>, &str) {
+    match name.split_once('#') {
+        Some((i, f)) => (Some(i), f),
+        None => (None, name),
+    }
+}
+
+impl<T: 'static> Store<T> {
+    /// Find export `name` of `instance`, following re-exported imports to
+    /// the instance that implements it.
+    fn find_export(&self, instance: u32, name: &str) -> Result<(u32, usize)> {
+        let (iface, func) = split_name(name);
+        let data = &self.instances[instance as usize];
+        if let Some(k) = data
+            .plan
             .exports
             .iter()
-            .enumerate()
-            .find(|(_, e)| e.interface.as_deref() == iface && e.name == func)
-            .ok_or_else(|| Error::UnresolvedImport { name: name.into() })
+            .position(|e| e.interface.as_deref() == iface && e.name == func)
+        {
+            return Ok((instance, k));
+        }
+        match data
+            .reexported
+            .iter()
+            .find(|r| r.interface.as_deref() == iface && r.name == func)
+        {
+            Some(Reexported {
+                target: Some(t), ..
+            }) => Ok(*t),
+            Some(_) => Err(Error::Unimplemented(
+                "calling a host function through a component's re-export",
+            )),
+            None => Err(Error::UnresolvedImport { name: name.into() }),
+        }
     }
+}
 
+impl InstanceData {
     /// Callee-side adapter imports for one of this instance's exports.
     fn callee_import(&self, export: &ExportFunc, imp: AdapterImport) -> Result<Option<JsValue>> {
         let (memory, realloc) = guest_memory(
             &self.plan,
             &self.core_exports,
+            &self.lowered,
             &export.options,
             &export.name,
         )?;
         Ok(match imp {
             AdapterImport::CalleeMemory => Some(need(memory, "callee memory")?),
             AdapterImport::CalleeRealloc => Some(need(realloc, "callee realloc")?),
-            AdapterImport::CalleeFunc => Some(core_source(&self.core_exports, &export.core)?),
+            AdapterImport::CalleeFunc => Some(core_source(
+                &self.core_exports,
+                &self.lowered,
+                &export.core,
+            )?),
             AdapterImport::CalleePostReturn => {
                 let idx = export
                     .options
@@ -450,6 +529,7 @@ impl InstanceData {
                     .expect("adapter asked for post-return");
                 Some(core_source(
                     &self.core_exports,
+                    &self.lowered,
                     &self.plan.post_returns[idx as usize],
                 )?)
             }
@@ -475,8 +555,9 @@ impl Instance {
         R: ValTypes + Lift,
     {
         let store = store.as_context_mut().0;
-        let data = &store.instances[self.id as usize];
-        let (_, export) = data.export(name)?;
+        let (id, k) = store.find_export(self.id, name)?;
+        let data = &store.instances[id as usize];
+        let export = &data.plan.exports[k];
         check_sig(
             name,
             (&P::val_types(), &R::val_types()),
@@ -484,6 +565,72 @@ impl Instance {
             (&export.sig.params, &export.sig.results),
             &data.res_types,
         )?;
+        let (table_index, promising) = host_adapter(store, id, k)?;
+        Ok(TypedFunc {
+            table_index,
+            instance: id,
+            promising,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Look up an exported function whose type is only known at runtime
+    /// (see [`Func`]). Names are as for [`Self::get_typed_func`].
+    pub fn get_func(&self, mut store: impl AsContextMut, name: &str) -> Result<Func> {
+        let store = store.as_context_mut().0;
+        let (id, k) = store.find_export(self.id, name)?;
+        let codec = Rc::new(values::FuncCodec::new(
+            &store.instances[id as usize].plan.exports[k].ty,
+        ));
+        let (table_index, promising) = host_adapter(store, id, k)?;
+        Ok(Func {
+            table_index,
+            instance: id,
+            promising,
+            codec,
+        })
+    }
+
+    /// The names of this instance's exported functions, as accepted by
+    /// [`Self::get_func`], with their types.
+    pub fn exports<T: 'static>(&self, store: impl AsContext<Data = T>) -> Vec<(String, FuncType)> {
+        let store = store.as_context();
+        let data = &store.0.instances[self.id as usize];
+        let mut out = export_list(&data.plan);
+        for r in &data.reexported {
+            if let Some((i, k)) = r.target {
+                let ty = store.0.instances[i as usize].plan.exports[k].ty.clone();
+                out.push((full_name(r.interface.as_deref(), &r.name), ty));
+            }
+        }
+        out
+    }
+}
+
+fn full_name(interface: Option<&str>, name: &str) -> String {
+    match interface {
+        Some(i) => format!("{i}#{name}"),
+        None => name.to_string(),
+    }
+}
+
+fn export_list(plan: &LinkPlan) -> Vec<(String, FuncType)> {
+    plan.exports
+        .iter()
+        .map(|e| (full_name(e.interface.as_deref(), &e.name), e.ty.clone()))
+        .collect()
+}
+
+/// The host → guest adapter for export `k` of instance `id`, in the host
+/// table, and its `WebAssembly.promising` wrapper.
+fn host_adapter<T: 'static>(
+    store: &mut Store<T>,
+    id: u32,
+    k: usize,
+) -> Result<(u32, js_sys::Function)> {
+    {
+        let data = &store.instances[id as usize];
+        let export = &data.plan.exports[k];
         if export.sig.is_async || export.options.is_async {
             return Err(Error::Unimplemented("async exports (WASI p3)"));
         }
@@ -516,14 +663,11 @@ impl Instance {
             .insert(&func)
             .map_err(|e| js_err("table insert", e))?;
         let promising = WebAssembly::promising(func.unchecked_ref());
-        Ok(TypedFunc {
-            table_index,
-            instance: self.id,
-            promising,
-            _marker: PhantomData,
-        })
+        Ok((table_index, promising))
     }
+}
 
+impl Instance {
     /// Fast path for scalar-only exports: the guest's core function goes
     /// straight into the host table, with no adapter. One `call_indirect`
     /// per call.
@@ -537,8 +681,9 @@ impl Instance {
         R: ValTypes,
     {
         let store = store.as_context_mut().0;
-        let data = &store.instances[self.id as usize];
-        let (_, export) = data.export(name)?;
+        let (id, k) = store.find_export(self.id, name)?;
+        let data = &store.instances[id as usize];
+        let export = &data.plan.exports[k];
         check_sig(
             name,
             (&P::val_types(), &R::val_types()),
@@ -560,14 +705,14 @@ impl Instance {
                 detail: format!("not directly callable ({strategy:?}); use get_typed_func"),
             });
         }
-        let func = core_source(&data.core_exports, &export.core)?;
+        let func = core_source(&data.core_exports, &data.lowered, &export.core)?;
         let table_index = store
             .table
             .insert(&func)
             .map_err(|e| js_err("table insert", e))?;
         Ok(DirectFunc {
             table_index,
-            instance: self.id,
+            instance: id,
             _marker: PhantomData,
         })
     }
@@ -695,5 +840,118 @@ impl<P: typed::DirectCall<R>, R> DirectFunc<P, R> {
         let r = unsafe { params.call(self.table_index) };
         store.host.leave_instance(self.instance);
         Ok(r)
+    }
+}
+
+/// An exported function whose type is only known at runtime, called with
+/// [`Val`]s (mirrors `wasmtime::component::Func`).
+///
+/// It goes through the same generated adapter as a [`TypedFunc`]; only
+/// converting values to and from the canonical layout is interpreted.
+#[derive(Clone)]
+pub struct Func {
+    table_index: u32,
+    instance: u32,
+    promising: js_sys::Function,
+    codec: Rc<values::FuncCodec>,
+}
+
+impl Func {
+    /// The function's type, with names.
+    pub fn ty(&self) -> &FuncType {
+        &self.codec.ty
+    }
+
+    /// Parameter names and types.
+    pub fn params(&self) -> &[(String, Type)] {
+        &self.codec.ty.params
+    }
+
+    /// Result types.
+    pub fn results(&self) -> &[Type] {
+        &self.codec.ty.results
+    }
+
+    fn check_results(&self, results: &mut [Val]) -> Result<()> {
+        if results.len() != self.codec.results.len() {
+            return Err(Error::TypeMismatch {
+                name: "results".into(),
+                detail: format!(
+                    "expected {} result slots, got {}",
+                    self.codec.results.len(),
+                    results.len()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Call synchronously, writing results into `results` (which must have
+    /// one slot per result; their current contents are replaced). Values
+    /// that don't match the parameter types are an error before the guest
+    /// runs. Traps behave as with [`TypedFunc::call`].
+    pub fn call(
+        &self,
+        mut store: impl AsContextMut,
+        params: &[Val],
+        results: &mut [Val],
+    ) -> Result<()> {
+        self.check_results(results)?;
+        let store = store.as_context_mut().0;
+        let c = &self.codec;
+        let mut cx = LowerCx::default();
+        let mut args = Scratch::new(c.params_layout.0);
+        let mut res = Scratch::new(c.results_layout.0);
+        let (a, r) = (args.ptr(), res.ptr());
+        // SAFETY: the buffers fit the tuples; the strings and lists written
+        // point into `params` and `cx`, which outlive the call.
+        unsafe { values::FuncCodec::store(&c.params, params, a, &mut cx)? };
+        store.host.enter_instance(self.instance)?;
+        let _entered = host_func::enter(store);
+        unsafe {
+            let f =
+                core::mem::transmute::<usize, extern "C" fn(i32, i32)>(self.table_index as usize);
+            f(a as i32, r as i32);
+        }
+        store.host.leave_instance(self.instance);
+        drop(cx);
+        unsafe { values::FuncCodec::load(&c.results, r, results) };
+        Ok(())
+    }
+
+    /// Call through `WebAssembly.promising`; see [`TypedFunc::call_async`].
+    pub async fn call_async(
+        &self,
+        mut store: impl AsContextMut,
+        params: &[Val],
+        results: &mut [Val],
+    ) -> Result<()> {
+        self.check_results(results)?;
+        let store = store.as_context_mut().0;
+        let c = &self.codec;
+        let mut cx = LowerCx::default();
+        let mut args = vec![0u64; (c.params_layout.0 as usize).div_ceil(8).max(1)];
+        let mut res = vec![0u64; (c.results_layout.0 as usize).div_ceil(8).max(1)];
+        let (a, r) = (args.as_mut_ptr() as *mut u8, res.as_mut_ptr() as *mut u8);
+        unsafe { values::FuncCodec::store(&c.params, params, a, &mut cx)? };
+        store.host.enter_instance(self.instance)?;
+        store.host.trap = None;
+        let _entered = host_func::enter(store);
+        let settled = match self.promising.call2(
+            &JsValue::NULL,
+            &JsValue::from(a as u32),
+            &JsValue::from(r as u32),
+        ) {
+            Ok(promise) => JsFuture::from(js_sys::Promise::from(promise)).await,
+            Err(e) => Err(e),
+        };
+        let _again = host_func::enter(store);
+        store.host.leave_instance(self.instance);
+        if let Err(e) = settled {
+            return Err(store.host.trap.take().unwrap_or_else(|| trap_error(e)));
+        }
+        drop(cx);
+        unsafe { values::FuncCodec::load(&c.results, r, results) };
+        Ok(())
     }
 }

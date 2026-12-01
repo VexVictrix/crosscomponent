@@ -4,6 +4,7 @@
 
 pub mod decompose;
 pub mod fact;
+pub mod reexport;
 
 /// The wasm features we validate generated modules against and require from
 /// the browser.

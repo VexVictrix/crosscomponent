@@ -1,0 +1,7 @@
+package test:composed2;
+
+let m = new test:math {};
+let p = new test:pass { "my:math/ops@1.0.0": m["my:math/ops@1.0.0"], ... };
+
+export p["my:math/ops@1.0.0"];
+export p["own"];

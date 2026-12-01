@@ -27,6 +27,10 @@ pub struct BorrowAny {
 }
 
 impl ResourceAny {
+    pub(crate) fn handle(&self) -> u32 {
+        self.handle
+    }
+
     pub fn borrow(&self) -> BorrowAny {
         BorrowAny {
             handle: self.handle,

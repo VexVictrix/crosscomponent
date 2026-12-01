@@ -12,7 +12,7 @@ use super::host_abi::Lower;
 use super::host_func::{self, HostFuncDef};
 use super::*;
 use crate::shared::wit::InterfaceName;
-use crate::web::compile::decompose::{Builtin, Initializer, LoweredImport, ResourceRef};
+use crate::web::compile::decompose::{Builtin, Initializer, LoweredImport, Reexport, ResourceRef};
 use crate::web::compile::fact::shim;
 
 enum Provider<T> {
@@ -51,6 +51,13 @@ pub struct Linker<T> {
     /// Satisfy any otherwise-unresolved `wasi:*` import with a stub that
     /// traps (naming the function) if it's ever called.
     wasi_stubs: bool,
+}
+
+/// An instance's re-exported imports, resolved (stored type-erased in
+/// `InstanceData::forwards`).
+pub(super) struct Forwards<T> {
+    funcs: Vec<(Option<String>, String, Provider<T>)>,
+    types: Vec<(Option<String>, String, TypeProvider<T>)>,
 }
 
 enum TypeProvider<T> {
@@ -142,6 +149,58 @@ impl<T: 'static> LinkerInstance<'_, T> {
     {
         let def = Provider::Host(Rc::new(HostFuncDef::wrap_async(f)));
         self.linker.insert(self.interface.as_deref(), name, def)?;
+        Ok(self)
+    }
+
+    /// Define a host function on dynamic [`Val`]s. It takes its type from
+    /// each import it satisfies: `params` holds the lifted arguments, and it
+    /// must fill `results` (one slot per result, pre-filled with
+    /// placeholders). Results of the wrong type trap the guest.
+    ///
+    /// ```ignore
+    /// linker.root().func_new("log", |_cx, params: &[Val], _results: &mut [Val]| {
+    ///     println!("{params:?}");
+    ///     Ok(())
+    /// })?;
+    /// ```
+    pub fn func_new<F>(&mut self, name: &str, f: F) -> Result<&mut Self>
+    where
+        F: Fn(StoreContextMut<'_, T>, &[Val], &mut [Val]) -> Result<()> + 'static,
+    {
+        let def = HostFuncDef {
+            params: vec![],
+            results: vec![],
+            kind: host_func::HostKind::Dynamic(Rc::new(f)),
+        };
+        self.linker.insert(
+            self.interface.as_deref(),
+            name,
+            Provider::Host(Rc::new(def)),
+        )?;
+        Ok(self)
+    }
+
+    /// The async form of [`Self::func_new`]: the guest suspends (JSPI)
+    /// until the future completes.
+    pub fn func_new_async<F>(&mut self, name: &str, f: F) -> Result<&mut Self>
+    where
+        F: for<'a> Fn(
+                StoreContextMut<'a, T>,
+                &'a [Val],
+                &'a mut [Val],
+            ) -> Box<dyn std::future::Future<Output = Result<()>> + 'a>
+            + 'static,
+    {
+        let def = HostFuncDef {
+            params: vec![],
+            results: vec![],
+            kind: host_func::HostKind::DynamicAsync(Rc::new(f)),
+        };
+        self.linker.insert(
+            self.interface.as_deref(),
+            name,
+            Provider::Host(Rc::new(def)),
+        )?;
         Ok(self)
     }
 
@@ -242,6 +301,8 @@ impl<T: 'static> Linker<T> {
 
     /// Make every export of `instance` available to later instantiations
     /// in the same store.
+    /// Re-exported imports are defined too, as whatever satisfied the
+    /// import when `instance` was instantiated.
     pub fn define_instance_exports(
         &mut self,
         store: impl AsContext<Data = T>,
@@ -249,6 +310,16 @@ impl<T: 'static> Linker<T> {
     ) -> Result<()> {
         let store = store.as_context();
         let data = &store.0.instances[instance.id as usize];
+        let fw = data
+            .forwards
+            .downcast_ref::<Forwards<T>>()
+            .expect("instance from a store of this type");
+        for (iface, name, p) in &fw.funcs {
+            self.insert(iface.as_deref(), name, p.clone())?;
+        }
+        for (iface, name, p) in &fw.types {
+            self.insert_type(iface.as_deref(), name, p.clone())?;
+        }
         for (k, e) in data.plan.exports.iter().enumerate() {
             let p = Provider::Export {
                 instance: instance.id,
@@ -304,18 +375,7 @@ impl<T: 'static> Linker<T> {
 
     /// The store resource type an imported resource resolves to.
     fn resolve_type(&self, import: &str, name: &str) -> Option<TypeProvider<T>> {
-        if let Some(m) = self.resource_types.get(import) {
-            return m.get(name).cloned();
-        }
-        let want = InterfaceName::parse(import)?;
-        self.resource_types
-            .iter()
-            .filter_map(|(iface, m)| {
-                let have = InterfaceName::parse(iface)?;
-                have.satisfies(&want).then_some((have.version, m))
-            })
-            .max_by_key(|(v, _)| *v)
-            .and_then(|(_, m)| m.get(name).cloned())
+        self.interface_types(import)?.get(name).cloned()
     }
 
     /// Whether `interface#name` (or root `name`) is already defined.
@@ -330,10 +390,16 @@ impl<T: 'static> Linker<T> {
         if imp.func.is_empty() {
             return self.root.get(&imp.import).cloned();
         }
-        if let Some(m) = self.interfaces.get(&imp.import) {
-            return m.get(&imp.func).cloned();
+        self.interface(&imp.import)?.get(&imp.func).cloned()
+    }
+
+    /// The functions defined for interface `import`: an exact match, else
+    /// the newest semver-compatible one.
+    fn interface(&self, import: &str) -> Option<&HashMap<String, Provider<T>>> {
+        if let Some(m) = self.interfaces.get(import) {
+            return Some(m);
         }
-        let want = InterfaceName::parse(&imp.import)?;
+        let want = InterfaceName::parse(import)?;
         self.interfaces
             .iter()
             .filter_map(|(name, m)| {
@@ -341,7 +407,84 @@ impl<T: 'static> Linker<T> {
                 have.satisfies(&want).then_some((have.version, m))
             })
             .max_by_key(|(v, _)| *v)
-            .and_then(|(_, m)| m.get(&imp.func).cloned())
+            .map(|(_, m)| m)
+    }
+
+    /// The resource types defined for interface `import`, matched like
+    /// [`Self::interface`].
+    fn interface_types(&self, import: &str) -> Option<&HashMap<String, TypeProvider<T>>> {
+        if let Some(m) = self.resource_types.get(import) {
+            return Some(m);
+        }
+        let want = InterfaceName::parse(import)?;
+        self.resource_types
+            .iter()
+            .filter_map(|(iface, m)| {
+                let have = InterfaceName::parse(iface)?;
+                have.satisfies(&want).then_some((have.version, m))
+            })
+            .max_by_key(|(v, _)| *v)
+            .map(|(_, m)| m)
+    }
+
+    /// Resolve a component's re-exported imports to their providers.
+    fn resolve_reexports(&self, plan: &LinkPlan) -> Result<(Forwards<T>, Vec<Reexported>)> {
+        let mut fw = Forwards {
+            funcs: Vec::new(),
+            types: Vec::new(),
+        };
+        let stub_ok = |import: &str| self.wasi_stubs && import.starts_with("wasi:");
+        for r in &plan.reexports {
+            match r {
+                Reexport::Func { name, import, func } => {
+                    let p = if func.is_empty() {
+                        self.root.get(import).cloned()
+                    } else {
+                        self.interface(import).and_then(|m| m.get(func).cloned())
+                    };
+                    match p {
+                        Some(p) => fw.funcs.push((None, name.clone(), p)),
+                        None if stub_ok(import) => {}
+                        None => {
+                            return Err(Error::UnresolvedImport {
+                                name: format!("{import}#{func} (re-exported as `{name}`)"),
+                            });
+                        }
+                    }
+                }
+                Reexport::Instance { name, import } => {
+                    let funcs = self.interface(import);
+                    let types = self.interface_types(import);
+                    if funcs.is_none() && types.is_none() {
+                        if stub_ok(import) {
+                            continue;
+                        }
+                        return Err(Error::UnresolvedImport {
+                            name: format!("{import} (re-exported as `{name}`)"),
+                        });
+                    }
+                    for (f, p) in funcs.into_iter().flatten() {
+                        fw.funcs.push((Some(name.clone()), f.clone(), p.clone()));
+                    }
+                    for (t, p) in types.into_iter().flatten() {
+                        fw.types.push((Some(name.clone()), t.clone(), p.clone()));
+                    }
+                }
+            }
+        }
+        let lookup = fw
+            .funcs
+            .iter()
+            .map(|(interface, name, p)| Reexported {
+                interface: interface.clone(),
+                name: name.clone(),
+                target: match p {
+                    Provider::Export { instance, export } => Some((*instance, *export)),
+                    Provider::Host(_) => None,
+                },
+            })
+            .collect();
+        Ok((fw, lookup))
     }
 
     pub async fn instantiate_async(
@@ -364,6 +507,7 @@ impl<T: 'static> Linker<T> {
                 return Err(Error::UnresolvedImport { name });
             }
         }
+        let (forwards, reexported) = self.resolve_reexports(&plan)?;
         let modules = component.modules().await?;
         let mut core_exports: Vec<Object> = Vec::new();
 
@@ -401,23 +545,49 @@ impl<T: 'static> Linker<T> {
             });
         }
 
+        let mut lowered: Vec<Option<JsValue>> = vec![None; plan.lowered_imports.len()];
+        let mut flags: Vec<Option<JsValue>> = vec![None; plan.num_component_instances as usize];
+        let mut adapter_map = None;
         for init in &plan.initializers {
             let Initializer::Instantiate { module, args } = init;
             let module_plan = &plan.modules[*module as usize];
             let imports = Object::new();
             for ((ns, field), arg) in module_plan.imports.iter().zip(args) {
                 let value = match arg {
-                    CoreSource::Lowered(k) => self.link_import(
+                    CoreSource::Lowered(k) => {
+                        let k = *k as usize;
+                        if lowered[k].is_none() {
+                            lowered[k] = Some(self.link_import(
+                                store,
+                                id,
+                                &plan,
+                                &core_exports,
+                                &lowered,
+                                k,
+                                &tables,
+                                &res_types,
+                            )?);
+                        }
+                        lowered[k].clone().unwrap()
+                    }
+                    CoreSource::Builtin(b) => builtin(
                         store,
-                        id,
                         &plan,
-                        &core_exports,
-                        *k as usize,
+                        *b,
                         &tables,
                         &res_types,
+                        &mut adapter_map,
+                        &core_exports,
                     )?,
-                    CoreSource::Builtin(b) => builtin(store, &plan, *b, &tables, &res_types)?,
-                    other => core_source(&core_exports, other)?,
+                    CoreSource::InstanceFlags(i) => match &flags[*i as usize] {
+                        Some(g) => g.clone(),
+                        None => {
+                            let g = flags_global()?;
+                            flags[*i as usize] = Some(g.clone());
+                            g
+                        }
+                    },
+                    other => core_source(&core_exports, &lowered, other)?,
                 };
                 let ns_key = field_key(ns);
                 let ns_obj = match Reflect::get(&imports, &ns_key) {
@@ -439,10 +609,27 @@ impl<T: 'static> Linker<T> {
             core_exports.push(instance.exports());
         }
 
+        // Lowered imports no core module took: a component may lift them as
+        // its own exports.
+        for k in 0..lowered.len() {
+            if lowered[k].is_none() {
+                lowered[k] = Some(self.link_import(
+                    store,
+                    id,
+                    &plan,
+                    &core_exports,
+                    &lowered,
+                    k,
+                    &tables,
+                    &res_types,
+                )?);
+            }
+        }
+
         // Destructors exist now that every core instance does.
         for (d, &ty) in plan.defined_resources.iter().zip(&defined) {
             if let Some(src) = &d.dtor {
-                let f = core_source(&core_exports, src)?;
+                let f = core_source(&core_exports, &lowered, src)?;
                 let idx = store.table.insert(&f).map_err(|e| js_err("dtor", e))?;
                 store.host.resources.set_dtor(ty, idx);
             }
@@ -453,6 +640,9 @@ impl<T: 'static> Linker<T> {
         store.instances.push(InstanceData {
             plan,
             core_exports,
+            lowered,
+            forwards: Box::new(forwards),
+            reexported,
             tables,
             res_types,
         });
@@ -466,6 +656,7 @@ impl<T: 'static> Linker<T> {
         caller: u32,
         plan: &LinkPlan,
         core_exports: &[Object],
+        lowered: &[Option<JsValue>],
         k: usize,
         tables: &[u32],
         res_types: &[u32],
@@ -482,19 +673,24 @@ impl<T: 'static> Linker<T> {
             return Err(Error::UnresolvedImport { name });
         };
         let (caller_memory, caller_realloc) =
-            guest_memory(plan, core_exports, &imp.options, &name)?;
+            guest_memory(plan, core_exports, lowered, &imp.options, &name)?;
         let caller_table = tables[imp.options.instance as usize];
         let rt = store.rt_imports()?;
 
         match provider {
             Provider::Host(def) => {
-                check_sig(
-                    &name,
-                    (&imp.sig.params, &imp.sig.results),
-                    res_types,
-                    (&def.params, &def.results),
-                    &[],
-                )?;
+                let def = if def.is_dynamic() {
+                    Rc::new(def.for_import(&imp.ty))
+                } else {
+                    check_sig(
+                        &name,
+                        (&imp.sig.params, &imp.sig.results),
+                        res_types,
+                        (&def.params, &def.results),
+                        &[],
+                    )?;
+                    def
+                };
                 let callee = store.host.register(&def, caller);
                 let dispatch = match callee {
                     CalleeAbi::HostAsync { .. } => host_func::suspending_dispatch(),
@@ -558,7 +754,7 @@ impl<T: 'static> Linker<T> {
                 );
                 if strategy == LinkStrategy::Direct {
                     // Scalars only: hand over the callee's core function itself.
-                    return core_source(&data.core_exports, &ex.core);
+                    return core_source(&data.core_exports, &data.lowered, &ex.core);
                 }
                 let module = adapt::generate(&AdapterSpec {
                     params: &imp.sig.params,
@@ -588,47 +784,141 @@ impl<T: 'static> Linker<T> {
     }
 }
 
-/// A `resource.new` / `rep` / `drop` built-in: a shim that binds the handle
-/// table and resource type, forwarding to the host's resource runtime.
+/// A canon built-in, as a core function: a shim that binds constants
+/// (handle table, resource type, or the instance's adapter map) and
+/// forwards to the host's resource runtime.
 fn builtin<T: 'static>(
     store: &mut Store<T>,
     plan: &LinkPlan,
     b: Builtin,
     tables: &[u32],
     res_types: &[u32],
+    adapter_map: &mut Option<u32>,
+    core_exports: &[Object],
 ) -> Result<JsValue> {
     use crate::shared::abi::CoreType::I32;
-    let (t, host_fn, results): (u32, usize, &[_]) = match b {
+    let table_consts = |t: u32| {
+        let rt = &plan.resource_tables[t as usize];
+        vec![
+            tables[rt.instance as usize] as i32,
+            res_types[t as usize] as i32,
+        ]
+    };
+    // How wasmtime's fused adapters name resource tables (plan indices) →
+    // this store's handle tables and types, registered once per instance.
+    let mut map = || {
+        *adapter_map.get_or_insert_with(|| {
+            let t = plan
+                .resource_tables
+                .iter()
+                .map(|rt| tables[rt.instance as usize])
+                .collect();
+            store.host.resources.add_adapter_map(t, res_types.to_vec())
+        }) as i32
+    };
+    let (consts, host_fn, params, results): (Vec<i32>, usize, &[_], &[_]) = match b {
         Builtin::ResourceNew { table } => (
-            table,
+            table_consts(table),
             host_func::cc_resource_new as *const () as usize,
+            &[I32],
             &[I32],
         ),
         Builtin::ResourceRep { table } => (
-            table,
+            table_consts(table),
             host_func::cc_resource_rep as *const () as usize,
+            &[I32],
             &[I32],
         ),
         Builtin::ResourceDrop { table } => (
-            table,
+            table_consts(table),
             host_func::cc_resource_drop as *const () as usize,
+            &[I32],
             &[],
         ),
+        Builtin::AdapterTransferOwn => (
+            vec![map()],
+            host_func::cc_adapter_transfer_own as *const () as usize,
+            &[I32, I32, I32],
+            &[I32],
+        ),
+        Builtin::AdapterTransferBorrow => (
+            vec![map()],
+            host_func::cc_adapter_transfer_borrow as *const () as usize,
+            &[I32, I32, I32],
+            &[I32],
+        ),
+        Builtin::AdapterTransferBorrowToOwner => (
+            vec![map()],
+            host_func::cc_adapter_borrow_to_owner as *const () as usize,
+            &[I32, I32],
+            &[I32],
+        ),
+        // No constants: the Rust functions have the imported signatures.
+        Builtin::AdapterEnterSyncCall => {
+            return store.funcref(host_func::cc_adapter_enter as *const () as usize, "enter");
+        }
+        Builtin::AdapterExitSyncCall => {
+            return store.funcref(host_func::cc_call_exit as *const () as usize, "exit");
+        }
+        Builtin::AdapterHostcallFuel => {
+            return store.funcref(
+                host_func::cc_adapter_hostcall_fuel as *const () as usize,
+                "fuel",
+            );
+        }
+        Builtin::AdapterTranscode { op, from, to } => {
+            let mem = |m: u32| core_item(core_exports, &plan.memories[m as usize]);
+            let m = store
+                .engine
+                .adapter_module(crate::web::compile::fact::TRANSCODERS)?;
+            let ns = Object::new();
+            Reflect::set(&ns, &field_key("from"), &mem(from)?)
+                .map_err(|e| js_err("transcoder", e))?;
+            Reflect::set(&ns, &field_key("to"), &mem(to)?).map_err(|e| js_err("transcoder", e))?;
+            let imports = Object::new();
+            Reflect::set(&imports, &field_key("t"), &ns).map_err(|e| js_err("transcoder", e))?;
+            let inst =
+                WebAssembly::Instance::new(&m, &imports).map_err(|e| js_err("transcoder", e))?;
+            return Reflect::get(&inst.exports(), &field_key(op.export()))
+                .map_err(|e| js_err("transcoder", e));
+        }
+        Builtin::AdapterTrap(code) => {
+            let id = host_func::register_stub(&format!("(component trap, code {code})"));
+            let wasm = shim::trap_shim(id as i32, &[], &[]);
+            return instantiate_shim(
+                store,
+                &wasm,
+                host_func::cc_stub_called as *const () as usize,
+            );
+        }
     };
-    let rt = &plan.resource_tables[t as usize];
-    let consts = [
-        tables[rt.instance as usize] as i32,
-        res_types[t as usize] as i32,
-    ];
-    let wasm = shim::const_shim(&consts, &[I32], results);
-    let m = store.engine.adapter_module(&wasm)?;
+    let wasm = shim::const_shim(&consts, params, results);
+    instantiate_shim(store, &wasm, host_fn)
+}
+
+fn instantiate_shim<T: 'static>(
+    store: &mut Store<T>,
+    wasm: &[u8],
+    host_fn: usize,
+) -> Result<JsValue> {
+    let m = store.engine.adapter_module(wasm)?;
     let imports = Object::new();
     let ns = Object::new();
-    let f = store.funcref(host_fn, "resource built-in")?;
+    let f = store.funcref(host_fn, "built-in")?;
     Reflect::set(&ns, &field_key(shim::SHIM_IMPORT.1), &f).map_err(|e| js_err("shim", e))?;
     Reflect::set(&imports, &field_key(shim::SHIM_IMPORT.0), &ns).map_err(|e| js_err("shim", e))?;
     let inst = WebAssembly::Instance::new(&m, &imports).map_err(|e| js_err("shim", e))?;
     Reflect::get(&inst.exports(), &field_key(shim::SHIM_EXPORT)).map_err(|e| js_err("shim", e))
+}
+
+/// The `may_leave` flag global for wasmtime's fused adapters: a mutable
+/// i32, non-zero when the instance may call out.
+fn flags_global() -> Result<JsValue> {
+    let desc = Object::new();
+    Reflect::set(&desc, &field_key("value"), &field_key("i32")).map_err(|e| js_err("global", e))?;
+    Reflect::set(&desc, &field_key("mutable"), &JsValue::TRUE).map_err(|e| js_err("global", e))?;
+    let g = WebAssembly::Global::new(&desc, &JsValue::from(1)).map_err(|e| js_err("global", e))?;
+    Ok(g.into())
 }
 
 /// A core function with `imp`'s lowered signature that reports `name` and

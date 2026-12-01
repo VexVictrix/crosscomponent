@@ -1,0 +1,10 @@
+package test:composed;
+
+import ping: func() -> u32;
+
+let m = new test:math {};
+let u = new test:user { "my:math/ops@1.0.0": m["my:math/ops@1.0.0"], ping };
+
+export u["run"];
+export ping as "ping2";
+export m["my:math/ops@1.0.0"];

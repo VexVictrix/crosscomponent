@@ -676,6 +676,83 @@ Chrome and Firefox.
     traps before post-return.
   - Not changed: resource destructors still get `&mut T` and can't fail.
 
+**Phase 6, continued — dynamic values and pass-through components**
+- **Status: done.**
+  - **Dynamic `Val` API** (mirrors `wasmtime::component::{Val, Func,
+    Linker::func_new}`), for hosts that only learn a component's types at
+    runtime:
+    - `Instance::get_func(store, name) -> Func`, with
+      `call`/`call_async(store, &[Val], &mut [Val])` and `params()` /
+      `results()` for its type.
+    - `LinkerInstance::func_new` / `func_new_async`: host functions on
+      `Val`s that take their type from each import they satisfy (they're
+      made concrete per import at link time, so they skip the signature
+      check). A result of the wrong type traps the guest with
+      `Error::TypeMismatch`.
+    - Reflection: `Component::exports()` / `imports()` and
+      `Instance::exports(store)` list functions with their `FuncType`.
+    - Named types: the plan keeps a `shared::types::Type` next to each
+      function's `ValType` signature, with record field, case and flag
+      names (from wasmtime-environ's type tables).
+    - Calls use the same adapters as typed calls. A `Codec` (layout tree:
+      offsets, discriminant sizes, payload offsets) is computed once per
+      function; each call walks it to write params into, and read results
+      out of, the canonical tuples in host memory. Values that don't match
+      the parameter types are an error before the guest runs.
+    - Cost: `classify(u32) -> enum` ~110 ns dynamic vs ~40 ns typed (most
+      of the difference is the `String` in `Val::Enum`); `greet(record) ->
+      string` with a host call ~1.3 µs either way, since copying dominates.
+    - Tests (`tests/web_dynamic.rs`) drive the wit-bindgen greeter guest
+      entirely through `Val`s, with its host interface implemented by
+      `func_new`.
+  - **Top-level re-exports of imports** (`(export "f" (func $imported))`,
+    `(export "ns:pkg/i" (instance $imported))`, as `wac` emits).
+    wasmtime-environ's translator rejects these, so
+    `compile::reexport::strip` removes them from the binary first, with
+    wasmparser/wasm-encoder, and records them in `LinkPlan::reexports`.
+    Only exports in the trailing run of export sections are removed
+    (where components put exports); later exports' func/instance indices
+    are renumbered. At instantiation the linker resolves each re-export to
+    the import's provider: `define_instance_exports` then defines the
+    original provider (another instance's export or a host function) under
+    the export's name, so importers link straight to it with no extra hop.
+    `get_typed_func`/`get_func` on a re-export forward to the providing
+    instance. Calling a host-provided re-export *from the host* isn't
+    supported (`Error::Unimplemented`). A whole-instance re-export forwards
+    everything the linker defines for that interface, which may be a
+    superset of the imported instance type.
+  - **Lowered imports lifted as exports** (`canon lift` of a `canon lower`
+    core function): every lowered import is now linked during
+    instantiation (also ones no core module takes), and kept per instance
+    so an export can use it as its core function.
+  - **Exports nested deeper than one instance:** named by path inside the
+    top-level interface (`my:outer/api@1.0.0#inner/deep/g`), matching how
+    nested imports were already named, so importers link by path.
+  - Tests: `tests/web_reexports.rs`, plus native tests of the binary
+    rewrite (`compile::reexport`).
+  - **Real `wac` compositions** (`tests/web_wac.rs`; sources in
+    `tests/wac`, rebuilt with `python tests/guests/build.py --wac`):
+    `wac plug` of scalar, string (UTF-8 and UTF-16) and resource-passing
+    components, and `wac compose` scripts that re-export an import and a
+    nested component's re-exported instance. Testing them found a gap no
+    hand-written test had hit: when one *nested* component calls another,
+    wasmtime-environ generates its own fused adapters (its FACT) inside
+    the plan, and those import runtime hooks. They're now provided:
+    - `may_leave` flag globals, one mutable i32 per component instance;
+    - resource transfer own/borrow/borrow-to-owner and enter/exit sync
+      call, mapped onto our handle tables through a per-instance map from
+      the plan's resource-table indices;
+    - hostcall fuel (unlimited);
+    - trap reporting;
+    - string transcoders (copy, UTF-8 → UTF-16, UTF-16 → UTF-8), which
+      wasmtime runs as native host calls; here they're wasm over the two
+      memories (`compile/fact/transcoders.wat`, compiled by `build.rs`,
+      instantiated per memory pair), so string copies stay in wasm.
+
+    The decomposer turns off wasmtime's `concurrency_support` tunable, so
+    these adapters don't use p3 task-context slots. Latin-1+UTF-16
+    transcoders and 64-bit memories remain unsupported.
+
 **Phase 7 — native backend** *(later)*
 - `native/` wrapping wasmtime, run against the shared conformance suite.
 

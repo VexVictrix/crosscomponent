@@ -68,7 +68,7 @@ pub struct LowerCx {
 }
 
 impl LowerCx {
-    fn alloc(&mut self, size: u32, align: u32) -> *mut u8 {
+    pub(crate) fn alloc(&mut self, size: u32, align: u32) -> *mut u8 {
         let p = cc_host_realloc(0, 0, align as i32, size as i32) as u32;
         self.temps.push((p, size, align));
         p as *mut u8

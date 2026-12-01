@@ -5,7 +5,8 @@ JavaScript on the call path. Data moves between components with multi-memory
 `memory.copy`, and component-model async is first class. The API is shaped so
 a wasmtime-backed native backend can follow.
 
-Status: phases 0–6 done, plus wasmtime-style host functions (see [docs/DESIGN.md](docs/DESIGN.md) for the
+Status: phases 0–6 done, plus wasmtime-style host functions, a dynamic `Val`
+API, and components that re-export their imports (see [docs/DESIGN.md](docs/DESIGN.md) for the
 architecture, roadmap and measurements).
 
 ```rust
@@ -28,4 +29,5 @@ cargo build --target wasm32-unknown-unknown  # browser backend
 CHROMEDRIVER=$(which chromedriver) cargo test --release --target wasm32-unknown-unknown --tests
 python tests/guests/build.py                  # rebuild guest fixtures (needs wasm32-wasip2; --big for the timing guest)
 CHROMEDRIVER=$(which chromedriver) cargo test --release --target wasm32-unknown-unknown --features compile-timing --test web_compile_timing
+python tests/guests/build.py --wac            # rebuild the wac compositions (needs `wac`, `wasm-tools`)
 ```

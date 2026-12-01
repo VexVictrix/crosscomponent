@@ -10,7 +10,7 @@ description = "Rust-to-Rust WebAssembly component dynamic linking for browsers (
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-wasm-encoder = "0.263"
+wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = "0.263"
 crosscomponent-macro = { path = "crates/crosscomponent-macro" }
 wasmtime-environ = { version = "51", default-features = false, features = ["component-model", "compile", "std"] }
@@ -27,6 +27,9 @@ wasm-bindgen-test = "0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Used natively to execute generated adapters/helpers in tests.
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime"] }
+
+[build-dependencies]
+wat = "1"
 
 [dev-dependencies]
 wat = "1"

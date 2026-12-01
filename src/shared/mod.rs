@@ -4,4 +4,5 @@
 pub mod abi;
 pub mod error;
 pub mod typed;
+pub mod types;
 pub mod wit;
