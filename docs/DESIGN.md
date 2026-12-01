@@ -798,7 +798,16 @@ Chrome and Firefox.
   - **Linking instances** (`define_instance_exports`): wasmtime has no
     API to link one instance's exports into another's imports, so each
     export is forwarded by an async `func_new` host function calling
-    `Func::call_async`.
+    `Func::call_async` (the export is looked up once, on the first call).
+    A guest → guest call plus a host call costs ~0.84 µs (wac-composed:
+    ~131 ns sync, ~254 ns `call_async`). Most of it is the nested
+    `call_async`, which runs on a second fiber: wasmtime's on-demand
+    allocator mapped a fresh fiber stack for it on every call (~9.4 µs),
+    so the engine now reuses stacks through `Config::with_host_stack`
+    (`src/native/stacks.rs`, Unix only; a small pool per engine). A sync
+    forwarder isn't possible: wasmtime 51 rejects a blocking `call` made
+    from inside a fiber ("cannot do blocking `call` from an async
+    context"), and importers are already on one.
   - **Behaviour aligned to wasmtime** in the browser backend: after a trap
     (including a failed host function or `wasi:cli/exit`) nothing in the
     store may be entered again. The browser used to allow it; wasmtime
@@ -856,7 +865,7 @@ Chrome and Firefox.
     | `concat` 64 KiB | ~4.7 µs (~26 GB/s) | ~4.7 µs | (~18 GB/s) |
     | echo 1 KiB, UTF-8 / UTF-16 guest | ~0.81 / ~2.5 µs | | |
     | guest → guest + host call, wac-composed | ~131 ns (`call`) | | |
-    | guest → guest + host call, linked at runtime | ~9.4 µs (`call_async`) | | ~4 ns guest → guest |
+    | guest → guest + host call, linked at runtime | ~0.84 µs (`call_async`; ~9.4 µs before fiber stacks were reused) | | ~4 ns guest → guest |
     | compile hello (103 KB) | ~16 ms (Cranelift) | | ~1–2 ms (lazy) |
     | instantiate + run hello with WASI | ~54 µs | | ~1.5 ms warm |
 
@@ -866,11 +875,11 @@ Chrome and Firefox.
     - Instantiation and WASI are much faster natively (no JS objects to
       build, no per-instance adapter compilation), compilation slower
       (Cranelift compiles eagerly; V8 compiles lazily).
-    - **Runtime-linked instances are slow natively:** each forwarded call is
-      an async host function running `Func::call_async`, which sets up a
-      new fiber per call (~9 µs). wac-composed components avoid it, since
-      wasmtime fuses the adapter. A faster forwarder is a possible
-      follow-up.
+    - **Runtime-linked instances cost more natively:** each forwarded call
+      is an async host function running a nested `Func::call_async` on a
+      second fiber (~0.84 µs with reused fiber stacks, down from ~9.4 µs
+      when each call mapped a new stack). wac-composed components avoid
+      it, since wasmtime fuses the adapter.
 
 ---
 

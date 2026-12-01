@@ -452,6 +452,7 @@ dependencies = [
  "criterion",
  "crosscomponent-macro",
  "js-sys",
+ "rustix",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",

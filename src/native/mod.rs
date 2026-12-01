@@ -20,6 +20,8 @@
 //! Store data is wrapped in a [`Data`] so the backend can keep its own
 //! per-store state (and implement wasmtime-wasi's view for WASI).
 
+#[cfg(unix)]
+mod stacks;
 mod values;
 pub mod wasi;
 
@@ -77,6 +79,10 @@ impl Engine {
         // Matches the browser backend: component-model async isn't
         // supported yet.
         cfg.concurrency_support(false);
+        // Nested `call_async`s (forwarded imports) would otherwise map a new
+        // fiber stack per call.
+        #[cfg(unix)]
+        cfg.with_host_stack(std::sync::Arc::new(stacks::PooledStacks::default()));
         let inner = wasmtime::Engine::new(&cfg).map_err(from_wasmtime)?;
         Ok(Self { inner })
     }
@@ -790,26 +796,35 @@ impl<T: 'static> Linker<T> {
             let (iface, path) = split_name(&full);
             let iface = iface.map(str::to_string);
             let path = path.to_string();
-            let full2 = full.clone();
+            let full2: std::sync::Arc<str> = full.as_str().into();
             let mut li = LinkerInstance {
                 linker: self,
                 interface: iface,
             };
+            // Resolved on the first call (`get_func` needs a mutable store).
+            let cached = std::sync::Arc::new(std::sync::OnceLock::<wc::Func>::new());
             li.with(&path, move |linker_inst, leaf| {
                 linker_inst.func_new_async(leaf, move |mut cx, _ty, params, results| {
                     let full = full2.clone();
+                    let cached = cached.clone();
                     Box::new(async move {
-                        let idx = Instance { inner: inst, id: 0 }
-                            .export_index(
-                                &mut StoreContextMut(wasmtime::AsContextMut::as_context_mut(
-                                    &mut cx,
-                                )),
-                                &full,
-                            )
-                            .map_err(to_wasmtime)?;
-                        let func = inst
-                            .get_func(&mut cx, idx)
-                            .ok_or_else(|| wasmtime::Error::msg(format!("no export {full}")))?;
+                        let func = match cached.get() {
+                            Some(f) => *f,
+                            None => {
+                                let idx = Instance { inner: inst, id: 0 }
+                                    .export_index(
+                                        &mut StoreContextMut(
+                                            wasmtime::AsContextMut::as_context_mut(&mut cx),
+                                        ),
+                                        &full,
+                                    )
+                                    .map_err(to_wasmtime)?;
+                                let f = inst.get_func(&mut cx, idx).ok_or_else(|| {
+                                    wasmtime::Error::msg(format!("no export {full}"))
+                                })?;
+                                *cached.get_or_init(|| f)
+                            }
+                        };
                         func.call_async(&mut cx, params, results).await
                     })
                 })
