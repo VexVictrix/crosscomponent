@@ -1,0 +1,477 @@
+# crosscomponent — design & plan
+
+Rust-to-Rust WebAssembly **component** linking that runs in the browser with
+**no JavaScript on the call path**, behind an API that can later be backed by
+wasmtime on native hosts.
+
+This document covers the web backend. The native backend is only a constraint
+on API shape for now.
+
+---
+
+## 1. Goals and non-goals
+
+**Goals**
+
+1. Load components at runtime (`fetch` → bytes) and link them dynamically:
+   one component's imports are satisfied by another component's exports, or by
+   Rust host functions, matched by WIT interface name + semver.
+2. Cross-component calls are **wasm → wasm**. No JS trampolines, no JS
+   marshalling, no `Uint8Array` copies.
+3. Data crosses components with **one `memory.copy` between linear memories**,
+   using the multi-memory proposal, inside generated adapter code.
+4. First-class **component-model async** (futures, streams, async lifts)
+   exposed as Rust `async fn` on the host side.
+5. A portable public API (`Engine`, `Store`, `Component`, `Linker`,
+   `Instance`, `TypedFunc`) shaped so a wasmtime backend can implement it
+   later without API changes.
+
+**Non-goals (for now)**
+
+- String encodings other than UTF-8, permanently. Components lifted or
+  lowered with `utf16` or `latin1+utf16` are rejected at link time with a
+  clear error. In exchange, strings never need transcoding.
+
+**Guests can be written in any language.** The library is written in Rust,
+but a guest can be any component that uses UTF-8 strings: Rust, C/C++, Go,
+JS (componentize-js), Python (componentize-py), C#, and so on. So the
+adapter compiler can't make Rust-specific assumptions: it honours each
+component's own `realloc`, `post-return`, memory and async options exactly as
+the canonical ABI specifies. The conformance suite includes guests from
+several languages.
+- Real WASI. WASI interfaces are stubbed (section 9).
+- Shared-memory threads.
+
+### What "no JavaScript" means here
+
+A browser can only create wasm instances through the `WebAssembly.*` JS API. We
+call that API **from Rust** (`js-sys`), only while loading and linking. The
+host crate still ships the small JS shim `wasm-bindgen` generates. We never
+handwrite JS, never generate per-component JS (unlike jco), and **no JS runs
+during a call**, whether guest → guest, host → guest or guest → host.
+
+---
+
+## 2. Background: how a component runs in a browser
+
+Browsers don't support components natively. A component is a tree of **core
+modules**, plus instructions for wiring them up: which core instance's export
+feeds which import, where `canon lift` / `canon lower` apply, which memory and
+`realloc` each function uses.
+
+jco (`js-component-bindgen`) turns that tree into core `.wasm` files plus JS
+that instantiates them and does the canonical-ABI lifting and lowering *in
+JS*. That JS is what we remove.
+
+Our approach is wasmtime's approach, rebuilt for the browser:
+
+| wasmtime (native)                          | crosscomponent (web)                                   |
+|--------------------------------------------|--------------------------------------------------------|
+| `wasmtime-environ` translates the component | same crate, compiled to wasm32 (or run ahead of time)  |
+| FACT: fused adapters, compiled by Cranelift | our FACT: adapters emitted as core wasm with `wasm-encoder`, compiled by the browser |
+| host calls through Cranelift trampolines    | host calls through the host's own funcref table (§5)   |
+| fiber-based async                           | callback-lift async plus an executor in the host (§7)  |
+
+---
+
+## 3. Crate layout
+
+```
+src/
+  lib.rs              picks the backend by target and re-exports the public API
+  shared/             backend-independent; no js-sys, no wasmtime
+    abi.rs            canonical ABI: value types, size/align, flattening
+    error.rs          the Error type
+    wit.rs            interface names, semver matching for dynamic linking
+    mod.rs
+  web/
+    compile/          pure Rust codegen; builds on any target so native
+                      `cargo test` covers it
+      decompose.rs    component bytes -> LinkPlan (wasmtime-environ)
+      fact/           adapter compiler (wasm-encoder)
+        mod.rs        choosing between a direct link and a fused adapter
+        copy.rs       multi-memory copy helpers
+    runtime/          wasm32 only. Uses js_sys::WebAssembly directly (decided:
+                      no wasm_runtime_layer / wasmer-js abstraction, which would
+                      hide table, multi-memory and JSPI access)
+      table.rs        funcref table trick for host<->guest calls
+      mod.rs          Engine / Store / Component / Linker / Instance / TypedFunc
+    wasi/             stub WASI providers
+  native/             (future) wasmtime-backed implementation of the same API
+```
+
+`web::compile` deliberately avoids the browser. Decomposition and adapter
+generation can be unit-tested and fuzzed natively. They can also run ahead of
+time, in a CLI or `build.rs`, to produce a precompiled plan (phase 6).
+
+---
+
+## 4. Loading: component → LinkPlan
+
+`Component::new(engine, bytes)`:
+
+1. Validate with `wasmparser` (component model, multi-memory enabled).
+2. Translate and inline with `wasmtime-environ`'s component translator. This
+   is the same machinery `js-component-bindgen` is built on. It yields:
+   - the list of core modules (static modules, compiled once each with
+     `WebAssembly.compile` and cached by content hash),
+   - an ordered list of **global initializers**: instantiate module *N* with
+     these imports, lower import *X* with options {memory, realloc, encoding,
+     async}, extract memory/realloc/post-return, and so on,
+   - the component's type tables, which we convert to `shared::abi::ValType`.
+3. Produce a serialisable **`LinkPlan`**: modules, initializers, imports and
+   exports with types. Nothing in it is browser-specific.
+
+**About `js-component-bindgen`:** its output is JS, so the library doesn't
+depend on it. We depend on the layer underneath (`wasmtime-environ` +
+`wasmparser`). jco stays useful as a **dev-time reference implementation**:
+the test suite runs the same component under jco and under crosscomponent and
+compares results (differential testing).
+
+`wit-parser` is the type model for host bindings (the `bindgen!`-style macro
+in phase 6) and for link-time type checks. `wit-component::decode` gets a
+`Resolve` out of a component binary.
+
+---
+
+## 5. The call path
+
+### 5.1 Three link strategies, fastest first
+
+For every import→export edge the linker picks the cheapest strategy that is
+correct (`web::compile::fact::LinkStrategy`):
+
+1. **Direct**: the signature flattens to scalars only (ints, floats, bool,
+   char, enums, flags; at most 16 flat params and 1 flat result; no strings,
+   lists or resources) and the export has no `post-return`. The importer's core
+   import is handed **the exporter's core export funcref itself**. No adapter
+   exists, and the call costs the same as any cross-instance wasm call (in V8,
+   one indirect call).
+2. **Fused adapter**: anything with memory involved. We generate one core
+   function per edge, batched into one adapter module per link so there is one
+   compile per link, not per function. For `f: func(s: string) -> string`:
+   ```
+   ;; memory 0 = caller, memory 1 = callee
+   dst = call $callee_realloc(0, 0, 1, len)
+   memory.copy 1 0 (dst, src, len)          ;; the single copy
+   ret = call $callee_f(dst, len)           ;; returns retptr in callee memory
+   (p, n) = i32.load 1 ret ; i32.load 1 ret+4
+   out = call $caller_realloc(0, 0, 1, n)
+   memory.copy 0 1 (out, p, n)
+   call $callee_post_return(ret)
+   write (out, n) to the caller's retptr in memory 0
+   ```
+   Records and variants are copied field by field from the canonical-ABI
+   layout. Contiguous byte-like lists (`list<u8>`, `list<f32>`, and any
+   list whose elements are pure scalars with no padding) are copied with one
+   `memory.copy` for the whole list. The adapter also enforces component-model
+   invariants (the `may_leave` / `may_enter` re-entrancy flags as wasm globals,
+   UTF-8 validation optional behind a flag) without leaving wasm.
+3. **Host thunk**: a call into Rust host state, either a host function or a
+   canon builtin such as `resource.drop`, `task.return` or `stream.read`.
+   Still wasm → wasm (§5.2).
+
+### 5.2 Host ↔ guest without JS: the funcref-table trick
+
+The host is itself a wasm module, built from Rust with wasm-bindgen, so it has
+a linear memory (`wasm_bindgen::memory()`) and an indirect function table
+(`wasm_bindgen::function_table()`).
+
+- **Host memory as an adapter memory.** A host↔guest adapter imports the
+  host's `WebAssembly.Memory` as one of its memories. Arguments go straight
+  from Rust's heap into the guest's heap with `memory.copy`, and back the same
+  way. Growing memory doesn't break this, because the adapter uses memory
+  instructions, not a cached `ArrayBuffer`.
+- **Host → guest.** The adapter funcref goes into the host's growable function
+  table (`Table.grow` + `Table.set`). In Rust a function pointer *is* a table
+  index on wasm32, so the host calls it as an ordinary
+  `extern "C" fn(i32, i32) -> i32`, which compiles to `call_indirect`. No JS.
+- **Guest → host.** Host functions are `extern "C"` thunks with fixed core
+  signatures. `Table.get(thunk as usize)` returns the thunk's funcref, which is
+  passed directly as the guest's (or adapter's) import. The host allocator is
+  exported the same way (`cc_host_realloc`), so adapters can allocate in host
+  memory for strings and lists going from guest to host.
+
+The host must be linked with a growable table (`-C link-arg=--growable-table`,
+set in `.cargo/config.toml`). The trick also relies on `call_indirect` type
+checks matching the adapter's signature exactly; the adapter compiler
+guarantees this.
+
+### 5.3 Cost model (targets to benchmark against)
+
+| call shape                         | expected cost                                        |
+|------------------------------------|------------------------------------------------------|
+| scalar → scalar, direct link       | one wasm→wasm cross-instance call                    |
+| `string` / `list<u8>` of N bytes   | 2 calls (realloc + callee) + `memory.copy` of N      |
+| host → guest scalar                | one `call_indirect`                                  |
+| stream<u8> chunk between guests    | one host thunk + one `memory.copy` (§7.3)            |
+
+Benchmarks (phase 2+) compare against jco on the same components: ns per
+scalar call, and GB/s for 1 KiB, 64 KiB and 1 MiB string and list round trips.
+
+---
+
+## 6. Dynamic linking
+
+```rust
+let engine = Engine::new(&Config::default())?;
+let mut store = Store::new(&engine, MyState::default());
+let mut linker = Linker::new(&engine);
+
+crosscomponent::web::wasi::add_stubs_to_linker(&mut linker)?;
+linker.root().func_wrap("my:app/log", "write", |cx, (msg,): (String,)| { ... })?;
+
+let math = Component::from_url(&engine, "/math.wasm").await?;
+let math_inst = linker.instantiate_async(&mut store, &math).await?;
+linker.define_instance_exports(&math_inst)?;          // math's exports can now satisfy imports
+
+let app = Component::from_url(&engine, "/app.wasm").await?;   // imports my:math/ops@1.2.0
+let app_inst = linker.instantiate_async(&mut store, &app).await?;
+
+let run = app_inst.get_typed_func::<(String,), (u32,)>(&mut store, "run")?;
+let n = run.call_async(&mut store, ("hello".into(),)).await?;
+```
+
+- **Resolution.** Imports are matched by `namespace:package/interface`, plus
+  semver compatibility: an import of `@1.2.0` accepts a provider of `@1.x`
+  where x ≥ 2, following the component-model rule. Ambiguity is an error
+  unless the provider is chosen explicitly.
+- **Type checking.** Each import's function and resource types are checked
+  structurally against the provider's export types before any code is
+  generated.
+- **Instantiation.** We walk the plan's initializers in order. When an
+  initializer needs a lowered import, the providing memory now exists, so we
+  emit (or reuse) the adapter at that point. The shim/fixup indirect-table
+  pattern that wit-component already emits for lowered imports takes care of
+  circular memory dependencies.
+- **Caching.** Compiled core modules are cached per `Engine` by hash. Adapter
+  modules are cached by *(caller ABI, callee ABI, signature)*, so linking the
+  same pair twice doesn't recompile.
+- **Later:** unloading or replacing a provider (hot swap) by swapping the
+  funcrefs in the importer's shim table.
+
+---
+
+## 7. Async
+
+> **Current scope: WASI preview 2.** P2 components have no component-model
+> async ABI. Their async model is `wasi:io/poll` pollables, and a guest blocks
+> by calling `poll` / `block`. We implement that with JSPI: a blocking host
+> import is an `async fn` on the Rust side, and the guest's stack suspends
+> until it resolves. The host API is still `async`
+> (`call_async`, `instantiate_async`). Everything after this note (the p3
+> async ABI, futures, streams) is **deferred** to a later p3 milestone.
+> `wasi:io/streams` in p2 are resources, handled through §8, not §7.3.
+
+We will later target the component-model async ABI (WASI 0.3 / "p3"). **JSPI is a hard
+dependency.** Callback (stackless) lifts are the fast path. Stackful async
+lifts, and sync code that calls something that blocks, suspend through JSPI
+(`WebAssembly.Suspending` / `WebAssembly.promising`, called from Rust via
+js-sys). That covers every guest language, whatever lift style its toolchain
+emits.
+
+### 7.1 Runtime state (host side, in Rust)
+
+Per `Store`, the host keeps:
+- tasks and subtasks, with their state and backpressure,
+- waitable sets,
+- future and stream ends, each with an optional pending read or write
+  (pointer, length, memory id).
+
+The canon builtins (`task.return`, `waitable-set.{new,wait,poll,drop}`,
+`waitable.join`, `subtask.drop`, `stream.*`, `future.*`, `context.{get,set}`,
+`backpressure.set`, `yield`) are host thunks (§5.2): wasm → wasm calls into
+this state.
+
+### 7.2 Executor
+
+A single-threaded executor owned by the `Store`. Guest tasks advance by calling
+their callback export with an event; host futures are ordinary Rust futures.
+The executor is driven by `wasm_bindgen_futures::spawn_local` (the browser
+microtask queue, with no handwritten JS). `TypedFunc::call_async` returns a
+Rust future that resolves when the callee runs `task.return`.
+
+### 7.3 Streams with zero intermediate buffers
+
+When a `stream.write` in component A meets a pending `stream.read` in
+component B, the host calls a generated **copy helper** for the memory pair
+(A, B): `memory.copy B A (dst, src, n * elem_size)`. Bytes go straight from A's
+heap to B's heap. Copy helpers are generated once per memory pair and cached.
+Host-side streams use the host memory as one end.
+
+### 7.4 Sync ↔ async edges
+
+- Async caller → sync callee: the callee runs to completion inside the
+  subtask.
+- Sync caller → async callee, or a sync import backed by an async host
+  function: the sync caller's stack is suspended with JSPI until the result
+  is ready. Host functions (WASI stubs included) can always be written as
+  `async fn`.
+- JSPI suspends the whole stack, so the host-side entry into the guest must
+  be wrapped with `WebAssembly.promising`. `call_async` does this
+  automatically.
+
+---
+
+## 8. Resources
+
+- `own` / `borrow` handles live in per-instance handle tables in the Store.
+  `resource.new`, `resource.rep` and `resource.drop` are host thunks.
+- Passing a handle across components is a table move (own) or a scoped lend
+  (borrow), done by the adapter calling a host thunk.
+- Later: move the handle tables into a reserved region of adapter-owned wasm
+  memory, so `resource.rep` becomes an inline load instead of a call.
+
+---
+
+## 9. WASI stubs
+
+`web::wasi` provides a linker helper that defines every WASI interface a
+`wasm32-wasip2` Rust guest typically imports, each with a stub policy:
+
+| interface                          | stub behaviour                                     |
+|------------------------------------|----------------------------------------------------|
+| `wasi:cli/environment`             | empty args and env                                 |
+| `wasi:cli/std{out,err}` + `io/streams` | writes go to `console.log` / `console.error` (via web-sys) |
+| `wasi:cli/exit`                    | trap with the exit code                            |
+| `wasi:clocks/*`                    | `performance.now()` / `Date.now()` via web-sys     |
+| `wasi:random/*`                    | `crypto.getRandomValues` via web-sys               |
+| `wasi:filesystem/*`, `wasi:sockets/*` | return the error variant (`unsupported`), never trap |
+
+Anything else falls back to a generic stub that traps with the interface and
+function name.
+
+---
+
+## 10. Portability to native (wasmtime)
+
+- The public types mirror `wasmtime::component`: `Engine`, `Store<T>`,
+  `Component`, `Linker<T>`, `Instance`, `TypedFunc<P, R>`, `func_wrap`,
+  `instantiate_async`. The future `native` backend is mostly a thin wrapper.
+- `shared::abi` defines the `ComponentType` / `Lift` / `Lower` traits that
+  user types derive. Both backends use the same canonical-ABI layout, so a
+  derive works unchanged on either.
+- Everything browser-specific (table trick, `js-sys`, the microtask executor)
+  stays in `web::runtime`.
+- A shared conformance suite of guest components and expected results runs
+  against every backend.
+
+---
+
+## 11. Browser requirements
+
+| feature                     | needed for                       | status (late 2026)                                            |
+|-----------------------------|----------------------------------|---------------------------------------------------------------|
+| multi-memory                | adapters, stream copies (**required**) | Chrome 120+, Firefox 125+; landed in WebKit Feb 2026, stable Safari version unconfirmed |
+| bulk memory, reference types | `memory.copy`, funcref tables   | all engines                                                   |
+| JSPI                        | stackful async, sync→async bridging (**required**) | Chrome 137+, Firefox 153+, Safari in progress   |
+| threads / SharedArrayBuffer | not used yet (see §14)            | needs cross-origin isolation (COOP/COEP)                      |
+
+No fallback is planned for engines without multi-memory, because the only
+fallback is copying in JS. `Engine::new` checks support with
+`WebAssembly.validate` on a tiny two-memory module and returns a clear error.
+
+---
+
+## 12. Phased plan
+
+Each phase ends with something runnable under `wasm-bindgen-test` in headless
+Chrome and Firefox.
+
+**Phase 0 — skeleton and spike** *(this commit, plus the spike)*
+- Crate layout, canonical-ABI layout/flattening, multi-memory copy-helper
+  generator, `LinkStrategy` selection, funcref-table helper.
+- Spike: two hand-written core modules. The host calls a guest through the
+  table trick, and a generated adapter copies a string between two memories.
+  Measure it. This proves the no-JS call path before we build on it.
+- **Spike result** (`tests/web_spike.rs`, headless Chromium, release build,
+  one run each): host → adapter (realloc + `memory.copy` + call) → guest,
+  through the host function table, with a guest → host call along the way.
+
+  | payload | function-table call | same adapter called through JS |
+  |---------|---------------------|--------------------------------|
+  | 16 B    | ~19 ns              | ~81 ns                         |
+  | 1 KiB   | ~28 ns (~37 GB/s)   | ~81 ns                         |
+  | 1 MiB   | ~23 µs (~46 GB/s)   | ~23 µs                         |
+
+  For small calls, the function-table path is about 4× faster than calling
+  through JS. Large payloads are limited by copy bandwidth either way. Not
+  yet tested in Firefox.
+- Test fixtures: a `tests/guests/` workspace of Rust guests built with
+  `wit-bindgen` for `wasm32-wasip2`.
+
+**Phase 1 — decompose and run one component**
+- `decompose.rs` over `wasmtime-environ`, producing a `LinkPlan`.
+- Instantiate a component with no imports and call a scalar export from the
+  host (direct strategy plus table trick).
+
+**Phase 2 — FACT adapters, sync**
+- Strings, lists (including the bulk-copy fast path), records, tuples,
+  variants, options, results, flags, enums; indirect params and results;
+  `post-return`.
+- Guest↔guest, host→guest and guest→host.
+- Typed API: `TypedFunc<P, R>` with `ComponentType` impls for std types.
+- Benchmarks against jco.
+
+**Phase 3 — Linker and dynamic linking**
+- Name and semver resolution, structural type checks, adapter caching,
+  `Component::from_url`, WASI stubs, error reporting.
+
+**Phase 4 — resources**
+- Handle tables, own/borrow transfer, destructors.
+
+**Phase 5 — p2 async via JSPI**
+- `wasi:io/poll` pollables, async host functions that suspend the guest
+  through JSPI, `call_async`.
+
+**Later — p3 async** (deferred)
+- Callback lifts, the canon async builtins, futures, and streams with direct
+  memory-to-memory copies.
+
+**Phase 6 — ergonomics and load time**
+- A `bindgen!` macro from WIT (via `wit-parser`) for typed host imports and
+  exports.
+- An AOT `LinkPlan` (serialised by a CLI or `build.rs`), so the browser build
+  doesn't need to ship `wasmtime-environ`.
+- Persist compiled modules in IndexedDB.
+
+**Phase 7 — native backend** *(later)*
+- `native/` wrapping wasmtime, run against the shared conformance suite.
+
+---
+
+## 13. Risks and open questions
+
+- **`wasmtime-environ` on wasm32**: it works (jco ships it inside wasm), but
+  it adds code size and churns between versions. Mitigations: pin the
+  version, and the AOT plan in phase 6.
+- **The table trick depends on toolchain details**: a growable table, wasm-bindgen's
+  handling of `__indirect_function_table`, and exact signature matches.
+  Phase 0 de-risks this.
+- **The async ABI is still moving.** Keep async in its own module and track
+  the spec and `wit-bindgen` releases.
+- **Safari multi-memory** in stable releases still needs confirming.
+- **Guest toolchains**: async guests need p3 async support in each
+  language's bindgen, so the fixture versions are pinned per language.
+
+---
+
+## 14. Threading model
+
+- **`Store` is `!Send` and lives on one thread (window or worker).** It owns
+  JS objects (`WebAssembly.Instance`, `Table`, funcrefs) that can't move
+  between realms, and wasm funcrefs can't be called across workers at all.
+  Even with SharedArrayBuffer, two workers can share memory bytes, never
+  instances or functions.
+- **`Engine` is cloneable per worker.** A compiled `WebAssembly.Module` can be
+  posted to a worker, so the engine's module and adapter cache can be shared:
+  compile once, then instantiate in each worker's own `Store`. No
+  SharedArrayBuffer is needed for this.
+- **Cross-worker calls go over channels**, not direct calls: a component in
+  worker A reaches one in worker B through a message-passing proxy, with
+  async semantics. The payload is copied once into a transferable buffer, or
+  into a shared buffer when cross-origin isolated.
+- **Shared-memory threads inside a component** wait on the component-model
+  shared-everything-threads proposal. Guests built today use non-shared
+  memory, and the host's memory would need an atomics build (`build-std`).
+  This is revisited once the proposal and the toolchains support it.

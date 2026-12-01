@@ -1,0 +1,16 @@
+//! # crosscomponent
+//!
+//! Rust-to-Rust WebAssembly component dynamic linking with no JavaScript on
+//! the call path. See `docs/DESIGN.md` for the architecture.
+//!
+//! - [`shared`]: backend-independent pieces (canonical ABI, WIT naming, errors).
+//! - [`web`]: the browser backend. `web::compile` is pure codegen and builds on
+//!   every target; `web::runtime` exists only on `wasm32`.
+
+pub mod shared;
+pub mod web;
+
+pub use shared::error::{Error, Result};
+
+#[cfg(target_arch = "wasm32")]
+pub use web::runtime::{Component, Config, Engine, Instance, Linker, Store, TypedFunc};

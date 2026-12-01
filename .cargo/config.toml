@@ -1,0 +1,5 @@
+[target.wasm32-unknown-unknown]
+# The host's indirect function table must be growable so generated adapters
+# can be inserted and called as plain Rust fn pointers (see docs/DESIGN.md §5.2).
+rustflags = ["-C", "link-arg=--growable-table"]
+runner = "wasm-bindgen-test-runner"
