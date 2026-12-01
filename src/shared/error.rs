@@ -10,6 +10,8 @@ pub enum Error {
     UnresolvedImport { name: String },
     /// A provider exists but its types don't match the import.
     TypeMismatch { name: String, detail: String },
+    /// A name was defined twice in a linker.
+    AlreadyDefined(String),
     /// The engine lacks a required wasm feature (e.g. multi-memory).
     UnsupportedEngine(&'static str),
     /// The guest trapped.
@@ -26,6 +28,7 @@ impl fmt::Display for Error {
             Error::TypeMismatch { name, detail } => {
                 write!(f, "type mismatch for `{name}`: {detail}")
             }
+            Error::AlreadyDefined(name) => write!(f, "`{name}` is already defined"),
             Error::UnsupportedEngine(feat) => {
                 write!(f, "wasm engine does not support required feature: {feat}")
             }

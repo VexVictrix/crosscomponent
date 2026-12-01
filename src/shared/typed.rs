@@ -44,23 +44,164 @@ scalar! {
     char => i32, Char, |x| x as i32, |c| char::from_u32(c as u32).unwrap_or('\u{FFFD}');
 }
 
-/// A tuple of component values: a parameter list or a result list.
-pub trait ValTypes {
+/// A Rust type with a component-model type and a canonical-ABI layout.
+pub trait ComponentType {
+    fn ty() -> ValType;
+    /// Canonical-ABI size and alignment (not necessarily Rust's).
+    const SIZE: u32;
+    const ALIGN: u32;
+    /// True when the canonical layout of `[Self]` equals Rust's layout of
+    /// `[Self]` and holds no pointers, so a slice can be shared or adopted
+    /// as-is instead of being converted element by element.
+    const BYTE_COPY: bool = false;
+}
+
+macro_rules! scalar_component_type {
+    ($($t:ty: $size:literal, $copy:literal;)*) => {$(
+        impl ComponentType for $t {
+            fn ty() -> ValType { <$t as Scalar>::TY }
+            const SIZE: u32 = $size;
+            const ALIGN: u32 = $size;
+            const BYTE_COPY: bool = $copy;
+        }
+    )*};
+}
+
+scalar_component_type! {
+    bool: 1, false; // Rust bool is 1 byte, but any non-zero byte must lift to true
+    u8: 1, true; i8: 1, true; u16: 2, true; i16: 2, true;
+    u32: 4, true; i32: 4, true; u64: 8, true; i64: 8, true;
+    f32: 4, true; f64: 8, true;
+    char: 4, false; // canonical char is a u32 that must be validated
+}
+
+impl ComponentType for String {
+    fn ty() -> ValType {
+        ValType::String
+    }
+    const SIZE: u32 = 8;
+    const ALIGN: u32 = 4;
+}
+impl ComponentType for &str {
+    fn ty() -> ValType {
+        ValType::String
+    }
+    const SIZE: u32 = 8;
+    const ALIGN: u32 = 4;
+}
+impl<T: ComponentType> ComponentType for Vec<T> {
+    fn ty() -> ValType {
+        ValType::List(Box::new(T::ty()))
+    }
+    const SIZE: u32 = 8;
+    const ALIGN: u32 = 4;
+}
+impl<T: ComponentType> ComponentType for &[T] {
+    fn ty() -> ValType {
+        ValType::List(Box::new(T::ty()))
+    }
+    const SIZE: u32 = 8;
+    const ALIGN: u32 = 4;
+}
+
+pub const fn align_to(n: u32, a: u32) -> u32 {
+    n.div_ceil(a) * a
+}
+
+pub const fn max(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+/// Layout of a two-case variant (`option`, `result`) with a u8 discriminant.
+pub const fn variant2_layout(payload_size: u32, payload_align: u32) -> (u32, u32, u32) {
+    let align = max(1, payload_align);
+    let payload_off = align_to(1, payload_align);
+    (
+        align_to(payload_off + payload_size, align),
+        align,
+        payload_off,
+    )
+}
+
+impl<T: ComponentType> ComponentType for Option<T> {
+    fn ty() -> ValType {
+        ValType::Option(Box::new(T::ty()))
+    }
+    const SIZE: u32 = variant2_layout(T::SIZE, T::ALIGN).0;
+    const ALIGN: u32 = variant2_layout(T::SIZE, T::ALIGN).1;
+}
+
+impl<T: ComponentType, E: ComponentType> ComponentType for Result<T, E> {
+    fn ty() -> ValType {
+        ValType::Result {
+            ok: Some(Box::new(T::ty())),
+            err: Some(Box::new(E::ty())),
+        }
+    }
+    const SIZE: u32 = variant2_layout(max(T::SIZE, E::SIZE), max(T::ALIGN, E::ALIGN)).0;
+    const ALIGN: u32 = variant2_layout(max(T::SIZE, E::SIZE), max(T::ALIGN, E::ALIGN)).1;
+}
+
+/// Record layout over `(size, align)` pairs: returns (size, align).
+pub const fn record_layout(fields: &[(u32, u32)]) -> (u32, u32) {
+    let mut s = 0;
+    let mut a = 1;
+    let mut i = 0;
+    while i < fields.len() {
+        s = align_to(s, fields[i].1) + fields[i].0;
+        a = max(a, fields[i].1);
+        i += 1;
+    }
+    (align_to(s, a), a)
+}
+
+/// A tuple of component values: a parameter list or a result list. Its
+/// layout is that of the equivalent record.
+pub trait ValTypes: ComponentType {
     fn val_types() -> Vec<ValType>;
 }
 
-macro_rules! val_types {
+macro_rules! tuples {
     ($($n:ident)*) => {
-        impl<$($n: Scalar),*> ValTypes for ($($n,)*) {
-            fn val_types() -> Vec<ValType> { vec![$($n::TY),*] }
+        impl<$($n: ComponentType),*> ComponentType for ($($n,)*) {
+            fn ty() -> ValType { ValType::Tuple(vec![$($n::ty()),*]) }
+            const SIZE: u32 = record_layout(&[$(($n::SIZE, $n::ALIGN)),*]).0;
+            const ALIGN: u32 = record_layout(&[$(($n::SIZE, $n::ALIGN)),*]).1;
+        }
+        impl<$($n: ComponentType),*> ValTypes for ($($n,)*) {
+            fn val_types() -> Vec<ValType> { vec![$($n::ty()),*] }
         }
     };
 }
 
-val_types!();
-val_types!(A);
-val_types!(A B);
-val_types!(A B C);
-val_types!(A B C D);
-val_types!(A B C D E);
-val_types!(A B C D E F);
+tuples!();
+tuples!(A);
+tuples!(A B);
+tuples!(A B C);
+tuples!(A B C D);
+tuples!(A B C D E);
+tuples!(A B C D E F);
+tuples!(A B C D E F G);
+tuples!(A B C D E F G H);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check<T: ComponentType>() {
+        let t = T::ty();
+        assert_eq!((T::SIZE, T::ALIGN), (t.size(), t.alignment()), "{t:?}");
+    }
+
+    #[test]
+    fn const_layouts_match_abi() {
+        check::<(u8, u32, u16)>();
+        check::<Option<u64>>();
+        check::<Option<String>>();
+        check::<Result<u64, String>>();
+        check::<Result<u8, u16>>();
+        check::<(Option<String>, Result<u64, String>)>();
+        check::<Vec<(u8, f64)>>();
+        check::<()>();
+    }
+}

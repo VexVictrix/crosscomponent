@@ -13,4 +13,7 @@ pub mod web;
 pub use shared::error::{Error, Result};
 
 #[cfg(target_arch = "wasm32")]
-pub use web::runtime::{Component, Config, Engine, Instance, Linker, Store, TypedFunc};
+pub use web::runtime::{
+    BorrowAny, Component, Config, DirectFunc, Engine, Instance, Linker, LinkerInstance,
+    ResourceAny, Store, TypedFunc,
+};

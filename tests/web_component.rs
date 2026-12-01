@@ -32,7 +32,10 @@ async fn setup() -> (Store<()>, crosscomponent::Instance) {
     let component = Component::new(&engine, &wat::parse_str(MATH).unwrap()).unwrap();
     let mut store = Store::new(&engine, ());
     let linker = Linker::new(&engine);
-    let instance = linker.instantiate_async(&mut store, &component).await.unwrap();
+    let instance = linker
+        .instantiate_async(&mut store, &component)
+        .await
+        .unwrap();
     (store, instance)
 }
 
@@ -40,7 +43,9 @@ async fn setup() -> (Store<()>, crosscomponent::Instance) {
 async fn calls_root_and_interface_exports() {
     let (mut store, inst) = setup().await;
 
-    let add = inst.get_typed_func::<(u32, u32), (u32,), _>(&mut store, "add").unwrap();
+    let add = inst
+        .get_typed_func::<(u32, u32), (u32,), _>(&mut store, "add")
+        .unwrap();
     assert_eq!(add.call_async(&mut store, (40, 2)).await.unwrap(), (42,));
     // u32 wraps the same as the guest's i32.add
     assert_eq!(add.call(&mut store, (u32::MAX, 2)).unwrap(), (1,));
@@ -73,15 +78,34 @@ async fn rejects_wrong_types_and_names() {
 #[wasm_bindgen_test]
 async fn bench_scalar_call() {
     let (mut store, inst) = setup().await;
-    let add = inst.get_typed_func::<(u32, u32), (u32,), _>(&mut store, "add").unwrap();
+    let direct = inst
+        .get_direct_func::<(u32, u32), (u32,), _>(&mut store, "add")
+        .unwrap();
+    let typed = inst
+        .get_typed_func::<(u32, u32), (u32,), _>(&mut store, "add")
+        .unwrap();
     let perf = web_sys::window().unwrap().performance().unwrap();
     let iters = 5_000_000u32;
+    let expected = (0..iters).fold(0u32, |a, i| a.wrapping_add(i));
+
     let t0 = perf.now();
     let mut acc = 0u32;
     for i in 0..iters {
-        acc = add.call(&mut store, (acc, i)).unwrap().0;
+        acc = direct.call(&mut store, (acc, i)).unwrap().0;
     }
-    let ms = perf.now() - t0;
-    assert_eq!(acc, (0..iters).fold(0u32, |a, i| a.wrapping_add(i)));
-    console_log!("scalar component call: {:.2} ns/call", ms * 1e6 / iters as f64);
+    let d = perf.now() - t0;
+    assert_eq!(acc, expected);
+
+    let t0 = perf.now();
+    let mut acc = 0u32;
+    for i in 0..iters {
+        acc = typed.call(&mut store, (acc, i)).unwrap().0;
+    }
+    let t = perf.now() - t0;
+    assert_eq!(acc, expected);
+    console_log!(
+        "scalar add: direct {:.2} ns/call | typed (adapter) {:.2} ns/call",
+        d * 1e6 / iters as f64,
+        t * 1e6 / iters as f64
+    );
 }

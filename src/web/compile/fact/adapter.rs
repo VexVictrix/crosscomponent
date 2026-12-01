@@ -111,9 +111,12 @@ mod tests {
         let engine = Engine::new(&cfg).unwrap();
         let mut store = Store::new(&engine, -1i32);
 
-        let wasm = wat::parse_str(include_str!("../../../../tests/fixtures/sum_bytes.wat")).unwrap();
+        let wasm =
+            wat::parse_str(include_str!("../../../../tests/fixtures/sum_bytes.wat")).unwrap();
         let callee_mod = Module::new(&engine, wasm).unwrap();
-        let observe = Func::wrap(&mut store, |mut c: Caller<'_, i32>, len: i32| *c.data_mut() = len);
+        let observe = Func::wrap(&mut store, |mut c: Caller<'_, i32>, len: i32| {
+            *c.data_mut() = len
+        });
         let callee = Instance::new(&mut store, &callee_mod, &[observe.into()]).unwrap();
 
         let caller_mem = Memory::new(&mut store, MemoryType::new(1, None).unwrap()).unwrap();
@@ -127,7 +130,12 @@ mod tests {
         let adapter = Instance::new(
             &mut store,
             &adapter_mod,
-            &[caller_mem.into(), callee_mem.into(), realloc.into(), func.into()],
+            &[
+                caller_mem.into(),
+                callee_mem.into(),
+                realloc.into(),
+                func.into(),
+            ],
         )
         .unwrap();
         let f = adapter

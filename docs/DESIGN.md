@@ -28,19 +28,23 @@ on API shape for now.
 
 **Non-goals (for now)**
 
-- String encodings other than UTF-8, permanently. Components lifted or
-  lowered with `utf16` or `latin1+utf16` are rejected at link time with a
-  clear error. In exchange, strings never need transcoding.
-
-**Guests can be written in any language.** The library is written in Rust,
-but a guest can be any component that uses UTF-8 strings: Rust, C/C++, Go,
-JS (componentize-js), Python (componentize-py), C#, and so on. So the
-adapter compiler can't make Rust-specific assumptions: it honours each
-component's own `realloc`, `post-return`, memory and async options exactly as
-the canonical ABI specifies. The conformance suite includes guests from
-several languages.
 - Real WASI. WASI interfaces are stubbed (section 9).
 - Shared-memory threads.
+- The `latin1+utf16` string encoding. It's recorded in the plan, but the
+  adapter generator rejects it with a clear error until someone needs it.
+
+**Guests can be written in any language.** The library is written in Rust,
+but a guest can be any component: Rust, C/C++, Go, JS (componentize-js),
+Python (componentize-py), C#, and so on. So the adapter compiler can't make
+Rust-specific assumptions: it honours each component's own `realloc`,
+`post-return`, memory, string-encoding and async options exactly as the
+canonical ABI specifies. The conformance suite includes guests from several
+languages.
+
+**String encodings.** UTF-8 is the default, and it's what the Rust host
+always uses. UTF-16 components are supported too: when the two sides of a
+call use different encodings, the adapter transcodes inside wasm (§5.1).
+When both sides use the same encoding, a string is one `memory.copy`.
 
 ### What "no JavaScript" means here
 
@@ -167,6 +171,16 @@ correct (`web::compile::fact::LinkStrategy`):
    `memory.copy` for the whole list. The adapter also enforces component-model
    invariants (the `may_leave` / `may_enter` re-entrancy flags as wasm globals,
    UTF-8 validation optional behind a flag) without leaving wasm.
+
+   **Transcoding.** UTF-8 ↔ UTF-16 conversion is emitted inline in the
+   adapter as plain wasm loops, with no host call and no JS:
+   - UTF-8 → UTF-16 allocates `2 × len` bytes. UTF-16 → UTF-8 allocates
+     `3 × len` bytes.
+   - The result is then shrunk to its exact size with `realloc`, which is
+     what lets the host adopt the buffer as a `String`.
+   - Unpaired surrogates become U+FFFD.
+   - Measured: about 3–4× the cost of a same-encoding copy on mixed
+     non-ASCII text. An ASCII fast path is a possible later optimisation.
 3. **Host thunk**: a call into Rust host state, either a host function or a
    canon builtin such as `resource.drop`, `task.return` or `stream.read`.
    Still wasm → wasm (§5.2).
@@ -418,13 +432,93 @@ Chrome and Firefox.
 - Guest↔guest, host→guest and guest→host.
 - Typed API: `TypedFunc<P, R>` with `ComponentType` impls for std types.
 - Benchmarks against jco.
+- **Status: mostly done.**
+  - `fact/adapt.rs` generates adapters from the type for strings, lists
+    (whole lists of plain bytes in one copy, others copied raw then fixed up
+    in place), records, tuples, variants/options/results (with flat-slot
+    join coercions), flags and enums, plus spilled params and results and
+    post-return.
+  - Two caller ABIs: `Flat` (guest → guest) and `Memory`, which gives every
+    host → guest call one fixed `(args_ptr, results_ptr)` signature.
+  - 10 adapter tests run the generated code natively on wasmtime.
+  - Host side (`runtime/host_abi.rs`): `Lower`/`Lift` for primitives,
+    `String`/`&str`, `Vec<T>`/`&[T]`, `Option`, `Result` and tuples.
+    Lowering a `&str` passes the Rust string's own bytes with no host copy;
+    lifting adopts adapter-allocated buffers without copying.
+  - Measured in Chromium: `get_direct_func` ~6 ns, typed scalar ~15 ns,
+    `concat(8 B)` ~85 ns, `concat(1 KiB)` ~200 ns, 64 KiB at ~18 GB/s.
+  - **Left:** guest→guest at runtime (needs the phase 3 linker; the generator
+    already supports it), guest→host (host functions, phase 3), host
+    `Lower`/`Lift` for user records/enums/flags (a derive macro, phase 6),
+    a jco comparison, and adapter caching.
 
 **Phase 3 — Linker and dynamic linking**
 - Name and semver resolution, structural type checks, adapter caching,
   `Component::from_url`, WASI stubs, error reporting.
+- **Status: done except WASI stubs.**
+  - `Linker` resolves lowered imports against Rust host functions
+    (`linker.instance("ns:pkg/iface@x.y.z")?.func_wrap(name, closure)`) and
+    against other instances' exports (`define_instance_exports`). It matches
+    the exact name first, then the newest semver-compatible provider.
+  - Signatures are checked structurally, and unresolved imports are
+    reported before anything is compiled.
+  - **Guest → guest:** a direct funcref for scalar-only signatures, otherwise
+    a `Flat`→`Lifted` adapter, transcoding when the encodings differ.
+  - **Guest → host:** a `Flat`→`Host` adapter. It writes the args tuple into
+    host memory and calls `cc_host_dispatch(func_id, args, results)`, then
+    `cc_host_post_return` once the results have been copied. The dispatcher
+    finds the store through a thread-local pointer set for every host →
+    guest call, so calls can nest.
+  - Core instances are created synchronously, so start functions can call
+    host imports.
+  - Compiled adapters are cached per `Engine` by their bytes.
+  - `Component::from_url` fetches through web-sys.
+  - Measured: guest → guest scalar call ~4 ns. Guest → guest string call
+    (UTF-8 → UTF-16 → UTF-8) ~110 ns. Setting the thread-local store pointer
+    raised host → guest direct calls from ~6 ns to ~10 ns; skipping it for
+    instances with no host imports would win that back.
+  - **WASI stubs moved after phase 4.** WASI p2 hands out resources almost
+    everywhere (`output-stream`, `error`, `pollable`), so stubs need
+    resource support first.
 
 **Phase 4 — resources**
 - Handle tables, own/borrow transfer, destructors.
+- **Status: guest-defined resources done.**
+  - **Plan:** records resource tables (resolved to defined or imported
+    resources), defined resources with their destructors, exported resource
+    types, and `resource.new` / `rep` / `drop` built-ins.
+  - **Runtime** (`host_func.rs`): one handle table per subcomponent instance,
+    plus a host table. Handles are 1-based and carry rep, type, own/borrow,
+    a lend count and their lender. Resource types are store-wide ids.
+  - **Built-ins:** each one is a small wasm shim (`fact/shim.rs`) that binds
+    its table and type as constants and forwards to one host function, so
+    there's still no JS.
+  - **Destructors:** a guest's destructor sits in the host function table
+    and runs after the state borrow is released, so it can re-enter.
+  - **Adapters:**
+    - `own` handles move with `transfer(from, to, type, h)`, which checks the
+      type and that the handle is owned and not lent out.
+    - `borrow`s are lent with `borrow(...)`. A borrow passed into the
+      implementing component arrives as the bare rep; otherwise a borrow
+      handle is created.
+    - Borrows are tracked per call between `enter` and `exit`. At `exit`,
+      borrows still outstanding are released, more leniently than the spec,
+      which traps.
+    - Handles inside variants, lists and records are handled, and so are
+      `own` handles in flat results.
+  - **Linking:** imported resource types resolve by name and semver against
+    exported ones. Signatures are compared after mapping resource indices
+    to store-wide type ids.
+  - **Host API:** `ResourceAny` (own; moves when passed) and `BorrowAny`.
+    Their types match any resource at link time and are checked at runtime
+    when the handle moves.
+  - Measured: guest↔guest create + move + 2 borrows + drop with destructor
+    ~196 ns. A host call passing a borrow ~49 ns.
+  - **Left:**
+    - Host-defined resources (Rust values as resources, which WASI needs).
+    - Typed `Resource<T>` wrappers on the host.
+    - Strict spec traps instead of the lenient borrow clean-up.
+    - Catchable traps: a misuse of a handle currently panics (a wasm trap).
 
 **Phase 5 — p2 async via JSPI**
 - `wasi:io/poll` pollables, async host functions that suspend the guest

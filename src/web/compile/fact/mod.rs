@@ -5,8 +5,10 @@
 //! (multi-memory) and moves arguments and results with `memory.copy`, so no
 //! JS runs during a call. See `docs/DESIGN.md` §5.
 
+pub mod adapt;
 pub mod adapter;
 pub mod copy;
+pub mod shim;
 
 use crate::shared::abi::{Direction, FlatSignature, ValType, flatten_func};
 
@@ -70,7 +72,11 @@ mod tests {
 
     #[test]
     fn scalars_link_directly() {
-        let s = choose_strategy(&[ValType::U32, ValType::F64], &[ValType::S64], Default::default());
+        let s = choose_strategy(
+            &[ValType::U32, ValType::F64],
+            &[ValType::S64],
+            Default::default(),
+        );
         assert_eq!(s, LinkStrategy::Direct);
     }
 
@@ -82,7 +88,11 @@ mod tests {
 
     #[test]
     fn multi_scalar_results_spill() {
-        let s = choose_strategy(&[], &[ValType::Tuple(vec![ValType::U32; 2])], Default::default());
+        let s = choose_strategy(
+            &[],
+            &[ValType::Tuple(vec![ValType::U32; 2])],
+            Default::default(),
+        );
         assert_eq!(s, LinkStrategy::Fused(FusedReason::Indirect));
     }
 }

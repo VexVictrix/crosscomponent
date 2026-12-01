@@ -69,15 +69,14 @@ impl ValType {
     /// Lowers sugar types (`tuple`, `enum`, `option`, `result`) to the
     /// record/variant they are defined as. Returns `None` for types that are
     /// already primitive.
-    fn desugar(&self) -> Option<ValType> {
+    pub fn desugar(&self) -> Option<ValType> {
         Some(match self {
             ValType::Tuple(ts) => ValType::Record(ts.clone()),
             ValType::Enum(n) => ValType::Variant(vec![None; *n as usize]),
             ValType::Option(t) => ValType::Variant(vec![None, Some((**t).clone())]),
-            ValType::Result { ok, err } => ValType::Variant(vec![
-                ok.as_deref().cloned(),
-                err.as_deref().cloned(),
-            ]),
+            ValType::Result { ok, err } => {
+                ValType::Variant(vec![ok.as_deref().cloned(), err.as_deref().cloned()])
+            }
             _ => return None,
         })
     }
@@ -223,8 +222,37 @@ impl ValType {
     }
 }
 
+/// Byte offset of each field in a record.
+pub fn record_offsets(fields: &[ValType]) -> Vec<u32> {
+    let mut s = 0;
+    fields
+        .iter()
+        .map(|f| {
+            s = align_to(s, f.alignment());
+            let off = s;
+            s += f.size();
+            off
+        })
+        .collect()
+}
+
+/// Size in bytes of a variant's discriminant.
+pub fn discriminant_size(cases: usize) -> u32 {
+    discriminant_type(cases).size()
+}
+
+/// Byte offset of a variant's payload.
+pub fn variant_payload_offset(cases: &[Option<ValType>]) -> u32 {
+    align_to(discriminant_size(cases.len()), max_case_alignment(cases))
+}
+
 fn max_case_alignment(cases: &[Option<ValType>]) -> u32 {
-    cases.iter().flatten().map(|c| c.alignment()).max().unwrap_or(1)
+    cases
+        .iter()
+        .flatten()
+        .map(|c| c.alignment())
+        .max()
+        .unwrap_or(1)
 }
 
 fn join(a: CoreType, b: CoreType) -> CoreType {
@@ -233,6 +261,30 @@ fn join(a: CoreType, b: CoreType) -> CoreType {
         _ if a == b => a,
         (I32, F32) | (F32, I32) => I32,
         _ => I64,
+    }
+}
+
+/// How a component encodes `string` values in its linear memory. UTF-8 is
+/// the default (and what the Rust host uses). UTF-16 strings are transcoded
+/// by the adapter, inside wasm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StringEncoding {
+    #[default]
+    Utf8,
+    /// `len` counts 16-bit code units; data is 2-aligned.
+    Utf16,
+    /// `latin1+utf16`: tagged per string. Recorded but not yet supported by
+    /// the adapter generator.
+    Latin1Utf16,
+}
+
+impl StringEncoding {
+    /// Alignment and bytes per unit of a string's data.
+    pub fn unit_size(self) -> u32 {
+        match self {
+            StringEncoding::Utf8 => 1,
+            StringEncoding::Utf16 | StringEncoding::Latin1Utf16 => 2,
+        }
     }
 }
 
@@ -290,7 +342,10 @@ mod tests {
     fn primitive_layout() {
         assert_eq!((ValType::U8.size(), ValType::U8.alignment()), (1, 1));
         assert_eq!((ValType::U64.size(), ValType::U64.alignment()), (8, 8));
-        assert_eq!((ValType::String.size(), ValType::String.alignment()), (8, 4));
+        assert_eq!(
+            (ValType::String.size(), ValType::String.alignment()),
+            (8, 4)
+        );
     }
 
     #[test]
