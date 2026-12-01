@@ -404,6 +404,12 @@ Chrome and Firefox.
 - `decompose.rs` over `wasmtime-environ`, producing a `LinkPlan`.
 - Instantiate a component with no imports and call a scalar export from the
   host (direct strategy plus table trick).
+- **Done.** `LinkPlan::from_component` runs in the browser (wasmtime-environ
+  compiled to wasm32). A plan is checked natively by executing it on
+  wasmtime's core API. `tests/web_component.rs` instantiates a component and
+  calls root-level and interface exports through `TypedFunc` at ~6 ns/call.
+  Exports are named `"func"` or `"iface#func"`. Guest traps aren't caught yet
+  (they come with JSPI in phase 5).
 
 **Phase 2 — FACT adapters, sync**
 - Strings, lists (including the bulk-copy fast path), records, tuples,

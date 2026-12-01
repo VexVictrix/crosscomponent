@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 wasm-encoder = "0.263"
 wasmparser = "0.263"
 wit-parser = "0.263"
-wasmtime-environ = { version = "51", default-features = false, features = ["component-model"] }
+wasmtime-environ = { version = "51", default-features = false, features = ["component-model", "compile", "std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2.130"
