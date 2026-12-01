@@ -3,8 +3,8 @@
 //! Built on `wasmtime-environ`'s component translator, the same foundation
 //! `js-component-bindgen` uses. The translator flattens nested components
 //! into one ordered list of core-instance initializers. We convert that list
-//! into our own plain-data plan, which has no wasmtime types in it, so it can
-//! be built ahead of time and serialised later (phase 6).
+//! into our own plain-data plan, so the runtime never touches wasmtime
+//! types.
 //!
 //! Core instances and their exports are referenced by **name**, because names
 //! are all the browser's `WebAssembly.Instance.exports` gives us.
@@ -171,7 +171,9 @@ impl LinkPlan {
             .iter()
             .find(|e| e.interface.as_deref() == interface && e.name == name)
     }
+}
 
+impl LinkPlan {
     /// Decompose a component binary into a plan.
     pub fn from_component(bytes: &[u8]) -> Result<Self> {
         let features = wasmparser::WasmFeatures::default() | super::required_features();

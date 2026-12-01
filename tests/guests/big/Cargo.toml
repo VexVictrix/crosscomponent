@@ -1,0 +1,18 @@
+[package]
+name = "big"
+version = "0.1.0"
+edition = "2024"
+
+# Standalone: not part of the crosscomponent workspace.
+# A deliberately large guest (regex, serde_json, syn) for compile-time
+# measurements; see tests/web_compile_timing.rs.
+[workspace]
+
+[dependencies]
+regex = "1"
+serde_json = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }
+
+[profile.release]
+opt-level = "s"
+strip = true

@@ -1,0 +1,39 @@
+package my:greeter@1.2.3;
+
+interface types {
+  record person {
+    name: string,
+    age: u32,
+    tags: list<string>,
+  }
+
+  enum mood { happy, sad, meh }
+
+  variant shape {
+    circle(f64),
+    rect(tuple<f64, f64>),
+    dot,
+  }
+}
+
+/// Implemented by the host.
+interface host {
+  use types.{person};
+  log: func(msg: string);
+  lookup: func(name: string) -> result<person, string>;
+}
+
+/// Implemented by the guest.
+interface api {
+  use types.{person, mood, shape};
+  greet: func(p: person) -> string;
+  classify: func(age: u32) -> mood;
+  area: func(s: shape) -> f64;
+  oldest: func(people: list<person>) -> option<person>;
+  find: func(name: string) -> result<person, string>;
+}
+
+world greeter {
+  import host;
+  export api;
+}

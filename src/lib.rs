@@ -10,6 +10,7 @@
 pub mod shared;
 pub mod web;
 
+pub use crosscomponent_macro::bindgen;
 pub use shared::error::{Error, Result};
 
 #[cfg(target_arch = "wasm32")]

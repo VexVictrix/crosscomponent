@@ -71,7 +71,7 @@ Our approach is wasmtime's approach, rebuilt for the browser:
 
 | wasmtime (native)                          | crosscomponent (web)                                   |
 |--------------------------------------------|--------------------------------------------------------|
-| `wasmtime-environ` translates the component | same crate, compiled to wasm32 (or run ahead of time)  |
+| `wasmtime-environ` translates the component | same crate, compiled to wasm32                         |
 | FACT: fused adapters, compiled by Cranelift | our FACT: adapters emitted as core wasm with `wasm-encoder`, compiled by the browser |
 | host calls through Cranelift trampolines    | host calls through the host's own funcref table (§5)   |
 | fiber-based async                           | callback-lift async plus an executor in the host (§7)  |
@@ -105,8 +105,7 @@ src/
 ```
 
 `web::compile` deliberately avoids the browser. Decomposition and adapter
-generation can be unit-tested and fuzzed natively. They can also run ahead of
-time, in a CLI or `build.rs`, to produce a precompiled plan (phase 6).
+generation can be unit-tested and fuzzed natively.
 
 ---
 
@@ -123,7 +122,7 @@ time, in a CLI or `build.rs`, to produce a precompiled plan (phase 6).
      these imports, lower import *X* with options {memory, realloc, encoding,
      async}, extract memory/realloc/post-return, and so on,
    - the component's type tables, which we convert to `shared::abi::ValType`.
-3. Produce a serialisable **`LinkPlan`**: modules, initializers, imports and
+3. Produce a plain-data **`LinkPlan`**: modules, initializers, imports and
    exports with types. Nothing in it is browser-specific.
 
 **About `js-component-bindgen`:** its output is JS, so the library doesn't
@@ -258,9 +257,12 @@ let n = run.call_async(&mut store, ("hello".into(),)).await?;
   emit (or reuse) the adapter at that point. The shim/fixup indirect-table
   pattern that wit-component already emits for lowered imports takes care of
   circular memory dependencies.
-- **Caching.** Compiled core modules are cached per `Engine` by hash. Adapter
-  modules are cached by *(caller ABI, callee ABI, signature)*, so linking the
-  same pair twice doesn't recompile.
+- **Caching.** Compiled core modules are cached per `Component` (two
+  `Component`s made from the same bytes compile twice; an `Engine`-wide cache
+  keyed by hash is planned). Adapter modules are cached per `Engine` by their
+  bytes, which encode *(caller ABI, callee ABI, signature)*, so linking the
+  same pair twice doesn't recompile. Nothing persists across page loads; see
+  "Where load time goes" under phase 6.
 - **Later:** unloading or replacing a provider (hot swap) by swapping the
   funcrefs in the importer's shim table.
 
@@ -568,12 +570,63 @@ Chrome and Firefox.
 - Callback lifts, the canon async builtins, futures, and streams with direct
   memory-to-memory copies.
 
-**Phase 6 — ergonomics and load time**
+**Phase 6 — ergonomics**
 - A `bindgen!` macro from WIT (via `wit-parser`) for typed host imports and
   exports.
-- An AOT `LinkPlan` (serialised by a CLI or `build.rs`), so the browser build
-  doesn't need to ship `wasmtime-environ`.
 - Persist compiled modules in IndexedDB.
+- **Status: done, with changes to the second item.**
+  - **`bindgen!`** (crate `crosscomponent-macro`, re-exported as
+    `crosscomponent::bindgen!`) reads WIT with `wit-parser` and generates:
+    - Rust types for records, enums and variants, with `ComponentType` /
+      `Lower` / `Lift` impls whose layouts are computed at compile time;
+    - a `Host` trait and `add_to_linker` per imported interface;
+    - an `Exports` struct with `call_<f>` / `call_<f>_async` per exported
+      interface;
+    - a world struct with `new` and a combined `add_to_linker`.
+
+    It's tested against a real wit-bindgen 0.63 guest
+    (`tests/guests/greeter`), an independent canonical-ABI implementation.
+    Not supported yet: resources, flags, async functions.
+  - **Precompiled plans were built, then removed.** A serialised `LinkPlan`
+    let the browser build drop `wasmtime-environ` (~814 KB gzipped with it,
+    ~121 KB without), but decomposing the 103 KB hello component in the
+    browser takes only ~1.9 ms, so it saved size, not load time. A single
+    loading path (component binaries in, decomposed in wasm) was judged
+    worth more than the size, so the format, the CLI and the `decompose`
+    feature are gone.
+  - **IndexedDB caching was dropped.** As far as I know, browsers no longer
+    allow storing `WebAssembly.Module` objects in IndexedDB. Engines cache
+    compiled code themselves for modules compiled from a URL's response
+    (`compileStreaming`). That cache keys on the URL, and our core modules
+    are pulled out of a component. A possible follow-up keeps one loading
+    path: store each extracted core module in Cache Storage under a URL
+    made from its hash and compile it with `compileStreaming`. Whether
+    engines apply their code cache to such responses is unverified.
+  - **Where load time goes** (`tests/web_compile_timing.rs`, headless
+    Chrome, desktop, ms, typical of 3 runs). `big` is a 1.8 MB release
+    guest using regex, serde_json and syn (`tests/guests/big`):
+
+    | component | decompose | compile (cold) | 1st instantiate | 1st run | warm instantiate | warm run |
+    |-----------|-----------|----------------|-----------------|---------|------------------|----------|
+    | hello, 100 KB | ~1.3 | ~1–2 | ~4 | ~2.4 | ~1.5 | ~0.12 |
+    | big, 1.8 MB   | ~3.5 | ~5   | ~8 | ~18  | ~1.6 | ~2.4  |
+
+    - The first component decomposed in a page pays a one-time ~30 ms
+      (and ~5 ms more on its first instantiation): V8 compiling
+      crosscomponent's own code lazily, not decomposition. In production
+      the host `.wasm` is loaded from a URL, so the browser's code cache
+      should cover this. Not verified here.
+    - `WebAssembly.compile` is cheap because V8 compiles functions lazily
+      on first call. Most compile cost shows up as the first run being
+      slower: ~15 ms of the first `big` run is compiling the code it
+      touches.
+    - Per page load, `big` pays about 25 ms of one-time cost (decompose,
+      compile, adapters, lazy compilation) against ~4 ms warm. A
+      persistent code cache could save part of the ~20 ms that is
+      compilation. That cost grows with code size, so it matters more
+      for much larger guests (e.g. interpreters packaged as components)
+      and slower devices. Native Cranelift compiles are much slower, so
+      caching should be worth more there.
 
 **Phase 7 — native backend** *(later)*
 - `native/` wrapping wasmtime, run against the shared conformance suite.
@@ -583,8 +636,8 @@ Chrome and Firefox.
 ## 13. Risks and open questions
 
 - **`wasmtime-environ` on wasm32**: it works (jco ships it inside wasm), but
-  it adds code size and churns between versions. Mitigations: pin the
-  version, and the AOT plan in phase 6.
+  it adds code size and churns between versions. Mitigation: pin the
+  version. Code size is accepted (phase 6 dropped precompiled plans).
 - **The table trick depends on toolchain details**: a growable table, wasm-bindgen's
   handling of `__indirect_function_table`, and exact signature matches.
   Phase 0 de-risks this.

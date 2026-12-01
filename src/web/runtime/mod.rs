@@ -177,6 +177,7 @@ pub struct Component {
 }
 
 impl Component {
+    /// Decompose a component binary.
     pub fn new(_engine: &Engine, bytes: &[u8]) -> Result<Self> {
         Ok(Self {
             plan: Rc::new(LinkPlan::from_component(bytes)?),
@@ -184,7 +185,7 @@ impl Component {
         })
     }
 
-    /// Fetch a component from a URL and decompose it.
+    /// Fetch a component binary from a URL and decompose it.
     pub async fn from_url(engine: &Engine, url: &str) -> Result<Self> {
         let window = web_sys::window().ok_or(Error::UnsupportedEngine("window"))?;
         let resp: web_sys::Response = JsFuture::from(window.fetch_with_str(url))

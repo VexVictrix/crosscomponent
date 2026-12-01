@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/crosscomponent-macro"]
+exclude = ["tests/guests"]
+
 [package]
 name = "crosscomponent"
 version = "0.1.0"
@@ -8,7 +12,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 wasm-encoder = "0.263"
 wasmparser = "0.263"
-wit-parser = "0.263"
+crosscomponent-macro = { path = "crates/crosscomponent-macro" }
 wasmtime-environ = { version = "51", default-features = false, features = ["component-model", "compile", "std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

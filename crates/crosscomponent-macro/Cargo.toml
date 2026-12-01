@@ -1,0 +1,15 @@
+[package]
+name = "crosscomponent-macro"
+version = "0.1.0"
+edition = "2024"
+description = "bindgen! for crosscomponent: typed host bindings from WIT"
+license = "MIT OR Apache-2.0"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+wit-parser = "0.263"
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"

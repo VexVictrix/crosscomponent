@@ -102,3 +102,14 @@ async fn bench_instantiate_and_run() {
         (perf.now() - t0) / n as f64
     );
 }
+
+#[wasm_bindgen_test]
+fn decompose_in_browser_timing() {
+    let engine = Engine::new(&Config::default()).unwrap();
+    let perf = web_sys::window().unwrap().performance().unwrap();
+    let t0 = perf.now();
+    let component = Component::new(&engine, HELLO).unwrap();
+    let t1 = perf.now();
+    assert!(!component.plan().lowered_imports.is_empty());
+    console_log!("hello_wasip2: decompose {:.2} ms", t1 - t0);
+}
