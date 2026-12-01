@@ -772,4 +772,37 @@ mod tests {
         let make = plan.find_export(None, "make").unwrap();
         assert!(matches!(make.sig.results[0], ValType::Own(_)));
     }
+
+    /// A real `wasm32-wasip2` Rust std binary (tests/guests/hello).
+    #[test]
+    fn decomposes_rust_wasip2_binary() {
+        let plan =
+            LinkPlan::from_component(include_bytes!("../../../tests/fixtures/hello_wasip2.wasm"))
+                .unwrap();
+        let run = plan
+            .exports
+            .iter()
+            .find(|e| {
+                e.name == "run"
+                    && e.interface
+                        .as_deref()
+                        .is_some_and(|i| i.starts_with("wasi:cli/run@0.2"))
+            })
+            .expect("wasi:cli/run export");
+        assert_eq!(
+            run.sig.results,
+            vec![ValType::Result {
+                ok: None,
+                err: None
+            }]
+        );
+        let mut imports: Vec<String> = plan
+            .lowered_imports
+            .iter()
+            .map(|i| format!("{}#{}", i.import, i.func))
+            .collect();
+        imports.sort();
+        eprintln!("{} imports:\n  {}", imports.len(), imports.join("\n  "));
+        assert!(imports.iter().any(|i| i.contains("wasi:cli/stdout")));
+    }
 }

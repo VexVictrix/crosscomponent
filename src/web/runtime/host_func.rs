@@ -80,6 +80,7 @@ pub(crate) trait Dispatch {
     fn call(&mut self, id: u32, args: u32, results: u32);
     fn post_return(&mut self, id: u32);
     fn resources(&mut self) -> *mut Resources;
+    fn host_dtor(&mut self, id: u32, rep: u32);
 }
 
 pub(crate) struct HostState<T> {
@@ -87,6 +88,7 @@ pub(crate) struct HostState<T> {
     pub funcs: Vec<Rc<HostCall<T>>>,
     pending: Vec<Box<dyn Any>>,
     pub resources: Resources,
+    host_dtors: Vec<Rc<dyn Fn(&mut T, u32)>>,
 }
 
 impl<T> HostState<T> {
@@ -96,7 +98,21 @@ impl<T> HostState<T> {
             funcs: Vec::new(),
             pending: Vec::new(),
             resources: Resources::new(),
+            host_dtors: Vec::new(),
         }
+    }
+
+    /// The store resource type for host resource type `type_id`, created on
+    /// first use with `dtor` as its destructor.
+    pub fn host_type(&mut self, type_id: std::any::TypeId, dtor: &Rc<dyn Fn(&mut T, u32)>) -> u32 {
+        if let Some(&ty) = self.resources.host_types.get(&type_id) {
+            return ty;
+        }
+        let ty = self.resources.new_type(HOST_TABLE);
+        self.host_dtors.push(dtor.clone());
+        self.resources.types[ty as usize].dtor = Some(Dtor::Host(self.host_dtors.len() as u32 - 1));
+        self.resources.host_types.insert(type_id, ty);
+        ty
     }
 
     /// Register a host function with this store, reusing its id if it's
@@ -121,6 +137,10 @@ impl<T> Dispatch for HostState<T> {
     }
     fn resources(&mut self) -> *mut Resources {
         &mut self.resources
+    }
+    fn host_dtor(&mut self, id: u32, rep: u32) {
+        let f = self.host_dtors[id as usize].clone();
+        f(&mut self.data, rep);
     }
 }
 
@@ -215,12 +235,19 @@ impl HandleTable {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum Dtor {
+    /// A guest destructor: an index into the host function table.
+    Guest(u32),
+    /// A Rust destructor registered with the store.
+    Host(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
 struct ResType {
     /// The table of the component instance that implements the resource:
     /// borrows lent *into* it arrive as the bare rep.
     home_table: u32,
-    /// Destructor, as an index into the host function table.
-    dtor: Option<u32>,
+    dtor: Option<Dtor>,
 }
 
 enum Lent {
@@ -240,6 +267,8 @@ pub(crate) struct Resources {
     tables: Vec<HandleTable>,
     types: Vec<ResType>,
     frames: Vec<Vec<Lent>>,
+    /// Host resource types by Rust type.
+    host_types: std::collections::HashMap<std::any::TypeId, u32>,
 }
 
 impl Resources {
@@ -260,7 +289,21 @@ impl Resources {
         self.types.len() as u32 - 1
     }
     pub fn set_dtor(&mut self, ty: u32, dtor: u32) {
-        self.types[ty as usize].dtor = Some(dtor);
+        self.types[ty as usize].dtor = Some(Dtor::Guest(dtor));
+    }
+
+    pub fn host_type_of(&self, t: std::any::TypeId) -> Option<u32> {
+        self.host_types.get(&t).copied()
+    }
+
+    /// A new own handle in the host table (a host resource leaving Rust).
+    pub fn host_new(&mut self, ty: u32, rep: u32) -> u32 {
+        self.new_handle(HOST_TABLE, ty, rep)
+    }
+
+    /// Take an own handle out of the host table, returning its rep.
+    pub fn host_take(&mut self, ty: u32, handle: u32) -> u32 {
+        self.take_own(HOST_TABLE, ty, handle).rep
     }
 
     fn checked(&mut self, table: u32, ty: u32, handle: u32) -> &mut Handle {
@@ -358,7 +401,7 @@ impl Resources {
 
     /// `resource.drop`. Returns `(dtor, rep)` to run after releasing the
     /// state borrow, since a destructor may re-enter.
-    fn drop_handle(&mut self, table: u32, ty: u32, handle: u32) -> Option<(u32, u32)> {
+    fn drop_handle(&mut self, table: u32, ty: u32, handle: u32) -> Option<(Dtor, u32)> {
         let h = *self.checked(table, ty, handle);
         if !h.own {
             self.tables[table as usize].remove(handle);
@@ -386,13 +429,23 @@ fn resources() -> *mut Resources {
     unsafe { (*current()).resources() }
 }
 
-fn run_dtor(d: Option<(u32, u32)>) {
-    if let Some((dtor, rep)) = d {
-        // SAFETY: `dtor` is a host-table slot holding the guest's destructor,
-        // whose core type is (i32) -> ().
-        let f = unsafe { core::mem::transmute::<usize, extern "C" fn(i32)>(dtor as usize) };
-        f(rep as i32);
+fn run_dtor(d: Option<(Dtor, u32)>) {
+    match d {
+        Some((Dtor::Guest(idx), rep)) => {
+            // SAFETY: `idx` is a host-table slot holding the guest's
+            // destructor, whose core type is (i32) -> ().
+            let f = unsafe { core::mem::transmute::<usize, extern "C" fn(i32)>(idx as usize) };
+            f(rep as i32);
+        }
+        Some((Dtor::Host(id), rep)) => unsafe { (*current()).host_dtor(id, rep) },
+        None => {}
     }
+}
+
+/// Run `f` against the current store's resource state. Only valid while a
+/// store is entered (inside a host → guest call or a host function).
+pub(crate) fn with_resources<X>(f: impl FnOnce(&mut Resources) -> X) -> X {
+    unsafe { f(&mut *resources()) }
 }
 
 pub extern "C" fn cc_resource_new(table: i32, ty: i32, rep: i32) -> i32 {
@@ -433,4 +486,28 @@ pub(crate) fn drop_host_handle(handle: u32) {
         r.drop_handle(HOST_TABLE, ty, handle)
     };
     run_dtor(d);
+}
+
+// ---------------------------------------------------------------------------
+// Stubs
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static STUB_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn register_stub(name: &str) -> u32 {
+    STUB_NAMES.with_borrow_mut(|v| {
+        if let Some(i) = v.iter().position(|n| n == name) {
+            return i as u32;
+        }
+        v.push(name.to_string());
+        v.len() as u32 - 1
+    })
+}
+
+/// Called by a stubbed import just before it traps.
+pub extern "C" fn cc_stub_called(id: i32) {
+    let name = STUB_NAMES.with_borrow(|v| v.get(id as usize).cloned().unwrap_or_default());
+    web_sys::console::error_1(&format!("crosscomponent: called stubbed import `{name}`").into());
 }

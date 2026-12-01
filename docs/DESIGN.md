@@ -338,24 +338,33 @@ Host-side streams use the host memory as one end.
 
 ---
 
-## 9. WASI stubs
+## 9. WASI (preview 2)
 
-`web::wasi` provides a linker helper that defines every WASI interface a
-`wasm32-wasip2` Rust guest typically imports, each with a stub policy:
+`crosscomponent::web::wasi::add_to_linker(&mut linker)` gives a store whose
+data implements `WasiView` (holding a `WasiCtx`) the following:
 
-| interface                          | stub behaviour                                     |
-|------------------------------------|----------------------------------------------------|
-| `wasi:cli/environment`             | empty args and env                                 |
-| `wasi:cli/std{out,err}` + `io/streams` | writes go to `console.log` / `console.error` (via web-sys) |
-| `wasi:cli/exit`                    | trap with the exit code                            |
-| `wasi:clocks/*`                    | `performance.now()` / `Date.now()` via web-sys     |
-| `wasi:random/*`                    | `crypto.getRandomValues` via web-sys               |
-| `wasi:filesystem/*`, `wasi:sockets/*` | return the error variant (`unsupported`), never trap |
+| interface | behaviour |
+|-----------|-----------|
+| `wasi:cli/environment` | args, env and cwd from `WasiCtx` |
+| `wasi:cli/exit` | flushes output, then traps |
+| `wasi:cli/std{in,out,err}`, `wasi:io/streams` | stdout/stderr go to `console.log` / `console.error`, line-buffered, or into `WasiCtx::capture`. Stdin reads report `closed`. |
+| `wasi:cli/terminal-*` | no terminal (`none`) |
+| `wasi:io/error`, `wasi:io/poll` | host resources; every pollable is always ready |
+| `wasi:clocks/*` | `performance.now()` / `Date.now()` |
+| `wasi:random/*` | `crypto.getRandomValues` |
+| `wasi:filesystem/preopens` | no directories |
 
-Anything else falls back to a generic stub that traps with the interface and
-function name.
-
----
+- **Stubs:** every other `wasi:*` function becomes a stub that logs its name
+  to the console and traps if it's called (`Linker::allow_wasi_stubs`).
+  Unresolved WASI resource types get inert host types, so components that
+  import more of WASI than they use still link.
+- **Versions:** interfaces are defined at `@0.2.99`, so semver matching
+  satisfies any 0.2.x import.
+- **Validated** with a real Rust std `wasm32-wasip2` binary
+  (`tests/guests/hello`, rebuilt by `tests/guests/build.sh`). It uses args,
+  HashMap seeding through `wasi:random`, both clocks, stdout and stderr.
+  Instantiate + link its 20 WASI imports + run takes ~1.9 ms with warm
+  caches.
 
 ## 10. Portability to native (wasmtime)
 
@@ -477,9 +486,8 @@ Chrome and Firefox.
     (UTF-8 → UTF-16 → UTF-8) ~110 ns. Setting the thread-local store pointer
     raised host → guest direct calls from ~6 ns to ~10 ns; skipping it for
     instances with no host imports would win that back.
-  - **WASI stubs moved after phase 4.** WASI p2 hands out resources almost
-    everywhere (`output-stream`, `error`, `pollable`), so stubs need
-    resource support first.
+  - WASI was moved after phase 4, because it needs host resources. It's
+    now done (§9).
 
 **Phase 4 — resources**
 - Handle tables, own/borrow transfer, destructors.
@@ -514,9 +522,19 @@ Chrome and Firefox.
     when the handle moves.
   - Measured: guest↔guest create + move + 2 borrows + drop with destructor
     ~196 ns. A host call passing a borrow ~49 ns.
+  - **Host-defined resources (done):**
+    - Register them with `linker.instance(..)?.resource::<R>(name, dtor)`.
+      The Rust type `R` identifies the resource type.
+    - Host functions use `Resource<R>` (own) and `Borrow<R>`.
+    - The rep is chosen by the host, typically an index into a table in
+      the store's data. Borrows arrive as the rep, since the host table is
+      the resource's home.
+    - A guest dropping its last own handle runs the Rust `dtor(data, rep)`.
+  - **Engine limit found:** engines cap how many `WebAssembly.Memory`
+    objects can be reserved at once. Instantiating many short-lived stores
+    in a tight loop can hit it before GC runs. The adapters' placeholder
+    caller memory is shared per thread for this reason.
   - **Left:**
-    - Host-defined resources (Rust values as resources, which WASI needs).
-    - Typed `Resource<T>` wrappers on the host.
     - Strict spec traps instead of the lenient borrow clean-up.
     - Catchable traps: a misuse of a handle currently panics (a wasm trap).
 

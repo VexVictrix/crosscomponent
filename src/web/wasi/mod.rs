@@ -1,58 +1,48 @@
-//! Stub WASI providers (`docs/DESIGN.md` §9). Real implementations are out of
-//! scope; the goal is for typical `wasm32-wasip2` Rust guests to link and run.
+//! WASI preview 2 for the browser: the small part that's useful, plus stubs.
+//!
+//! [`add_to_linker`] defines:
+//! - `wasi:cli/{environment, exit, stdin, stdout, stderr, terminal-*}`
+//! - `wasi:io/{error, poll, streams}` (output streams write to the browser
+//!   console, line-buffered, or into a capture buffer)
+//! - `wasi:clocks/{monotonic-clock, wall-clock}`
+//! - `wasi:random/{random, insecure, insecure-seed}`
+//! - `wasi:filesystem/preopens` (no directories)
+//!
+//! Every other `wasi:*` function becomes a stub that logs its name and traps
+//! if it's called (see [`crate::Linker::allow_wasi_stubs`]). The definitions
+//! use version [`WASI_P2_VERSION`], so they satisfy imports of any `0.2.x`
+//! up to it.
 
-/// What a stubbed interface does when called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StubPolicy {
-    /// Return an empty or default value (e.g. no args, no env).
-    Empty,
-    /// Forward to a browser API via web-sys (console, clocks, crypto).
-    Browser,
-    /// Return the interface's error variant (e.g. `unsupported`).
-    ErrorResult,
-    /// Trap, naming the interface and function.
-    Trap,
-}
+#[cfg(target_arch = "wasm32")]
+mod host;
 
-/// The default stub table. Interfaces not listed here fall back to
-/// [`StubPolicy::Trap`].
-pub const DEFAULT_STUBS: &[(&str, StubPolicy)] = &[
-    ("wasi:cli/environment", StubPolicy::Empty),
-    ("wasi:cli/exit", StubPolicy::Trap),
-    ("wasi:cli/stdin", StubPolicy::Empty),
-    ("wasi:cli/stdout", StubPolicy::Browser),
-    ("wasi:cli/stderr", StubPolicy::Browser),
-    ("wasi:io/error", StubPolicy::Empty),
-    ("wasi:io/streams", StubPolicy::Browser),
-    ("wasi:io/poll", StubPolicy::Empty),
-    ("wasi:clocks/monotonic-clock", StubPolicy::Browser),
-    ("wasi:clocks/wall-clock", StubPolicy::Browser),
-    ("wasi:random/random", StubPolicy::Browser),
-    ("wasi:random/insecure", StubPolicy::Browser),
-    ("wasi:random/insecure-seed", StubPolicy::Browser),
-    ("wasi:filesystem/types", StubPolicy::ErrorResult),
-    ("wasi:filesystem/preopens", StubPolicy::Empty),
-    ("wasi:sockets/tcp", StubPolicy::ErrorResult),
-    ("wasi:sockets/udp", StubPolicy::ErrorResult),
-];
+#[cfg(target_arch = "wasm32")]
+pub use host::{
+    Descriptor, DirectoryEntryStream, InputStream, IoError, OutputStream, Pollable, StreamError,
+    TerminalInput, TerminalOutput, WasiCtx, WasiView, add_to_linker,
+};
 
-/// Look up the stub policy for an interface name, ignoring its version.
-pub fn policy_for(interface: &str) -> StubPolicy {
-    let base = interface.split('@').next().unwrap_or(interface);
-    DEFAULT_STUBS
-        .iter()
-        .find(|(name, _)| *name == base)
-        .map(|(_, p)| *p)
-        .unwrap_or(StubPolicy::Trap)
+/// The version WASI interfaces are defined at. Semver matching lets a
+/// `0.2.N` provider satisfy imports of `0.2.0` through `0.2.N`, so a high
+/// patch number covers every 0.2 toolchain.
+pub const WASI_P2_VERSION: &str = "0.2.99";
+
+/// `wasi:<pkg>/<iface>@WASI_P2_VERSION`
+pub fn iface(pkg_iface: &str) -> String {
+    format!("wasi:{pkg_iface}@{WASI_P2_VERSION}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::wit::InterfaceName;
 
     #[test]
-    fn versioned_lookup() {
-        assert_eq!(policy_for("wasi:cli/stdout@0.2.3"), StubPolicy::Browser);
-        assert_eq!(policy_for("wasi:http/types@0.2.0"), StubPolicy::Trap);
+    fn version_covers_common_imports() {
+        let have = InterfaceName::parse(&iface("cli/stdout")).unwrap();
+        for v in ["0.2.0", "0.2.3", "0.2.6"] {
+            let want = InterfaceName::parse(&format!("wasi:cli/stdout@{v}")).unwrap();
+            assert!(have.satisfies(&want), "{v}");
+        }
     }
 }

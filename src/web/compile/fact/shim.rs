@@ -60,6 +60,37 @@ pub fn const_shim(consts: &[i32], params: &[CoreType], results: &[CoreType]) -> 
     module.finish()
 }
 
+/// A function with the given signature that calls `rt.f(id)` and then
+/// traps. Used for imports that are stubbed out.
+pub fn trap_shim(id: i32, params: &[CoreType], results: &[CoreType]) -> Vec<u8> {
+    let mut module = Module::new();
+    let mut types = TypeSection::new();
+    types.ty().function([wasm_encoder::ValType::I32], []);
+    types.ty().function(
+        params.iter().map(|&t| wt(t)),
+        results.iter().map(|&t| wt(t)),
+    );
+    module.section(&types);
+    let mut imports = ImportSection::new();
+    imports.import(SHIM_IMPORT.0, SHIM_IMPORT.1, EntityType::Function(0));
+    module.section(&imports);
+    let mut funcs = FunctionSection::new();
+    funcs.function(1);
+    module.section(&funcs);
+    let mut exports = ExportSection::new();
+    exports.export(SHIM_EXPORT, ExportKind::Func, 1);
+    module.section(&exports);
+    let mut f = Function::new([]);
+    f.instruction(&I::I32Const(id));
+    f.instruction(&I::Call(0));
+    f.instruction(&I::Unreachable);
+    f.instruction(&I::End);
+    let mut code = CodeSection::new();
+    code.function(&f);
+    module.section(&code);
+    module.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +98,8 @@ mod tests {
     #[test]
     fn validates() {
         let w = const_shim(&[3, 7], &[CoreType::I32], &[CoreType::I32]);
+        wasmparser::Validator::new().validate_all(&w).unwrap();
+        let w = trap_shim(1, &[CoreType::I64, CoreType::I32], &[CoreType::F64]);
         wasmparser::Validator::new().validate_all(&w).unwrap();
     }
 }

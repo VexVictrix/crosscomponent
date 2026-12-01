@@ -131,11 +131,19 @@ impl<T: ComponentType> ComponentType for Option<T> {
     const ALIGN: u32 = variant2_layout(T::SIZE, T::ALIGN).1;
 }
 
+/// `()` in a `result` position means "no payload" (`result<_, E>`).
+fn payload<T: ComponentType>() -> Option<Box<ValType>> {
+    match T::ty() {
+        ValType::Tuple(fs) if fs.is_empty() => None,
+        t => Some(Box::new(t)),
+    }
+}
+
 impl<T: ComponentType, E: ComponentType> ComponentType for Result<T, E> {
     fn ty() -> ValType {
         ValType::Result {
-            ok: Some(Box::new(T::ty())),
-            err: Some(Box::new(E::ty())),
+            ok: payload::<T>(),
+            err: payload::<E>(),
         }
     }
     const SIZE: u32 = variant2_layout(max(T::SIZE, E::SIZE), max(T::ALIGN, E::ALIGN)).0;
@@ -203,5 +211,14 @@ mod tests {
         check::<(Option<String>, Result<u64, String>)>();
         check::<Vec<(u8, f64)>>();
         check::<()>();
+        check::<Result<(), String>>();
+        check::<Result<(), ()>>();
+        assert_eq!(
+            <Result<(), ()>>::ty(),
+            ValType::Result {
+                ok: None,
+                err: None
+            }
+        );
     }
 }

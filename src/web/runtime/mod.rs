@@ -13,7 +13,7 @@ pub mod table;
 pub mod typed;
 
 pub use linker::{Linker, LinkerInstance};
-pub use resource::{BorrowAny, ResourceAny};
+pub use resource::{Borrow, BorrowAny, Resource, ResourceAny};
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -296,6 +296,9 @@ fn need(v: Option<JsValue>, what: &str) -> Result<JsValue> {
 /// Resource type id that matches any resource (used by host-side types,
 /// which are checked at runtime instead).
 pub(crate) const ANY_RESOURCE: u32 = u32::MAX;
+/// Public alias of the "any resource" type id, for hand-written
+/// `ComponentType` impls of types containing host resources.
+pub const ANY_RESOURCE_TYPE: u32 = ANY_RESOURCE;
 
 /// Map each `Own(i)` / `Borrow(i)` to its store-wide resource type, so types
 /// from different components can be compared. An empty map leaves them alone.
@@ -343,7 +346,11 @@ fn same(a: &ValType, b: &ValType) -> bool {
             x == y || *x == ANY_RESOURCE || *y == ANY_RESOURCE
         }
         (List(x), List(y)) | (Option(x), Option(y)) => same(x, y),
-        (Record(x), Record(y)) | (Tuple(x), Tuple(y)) => all(x, y),
+        // Records and tuples share a layout; field names aren't checked.
+        (Record(x), Record(y))
+        | (Tuple(x), Tuple(y))
+        | (Record(x), Tuple(y))
+        | (Tuple(x), Record(y)) => all(x, y),
         (Variant(x), Variant(y)) => {
             x.len() == y.len()
                 && x.iter().zip(y).all(|(p, q)| match (p, q) {

@@ -148,3 +148,105 @@ async fn bench_resource_calls() {
         "resources: run (new + move + 2 borrows + drop w/ dtor, guest↔guest) {run_ns:.1} ns | host borrow call {get_ns:.1} ns"
     );
 }
+
+// ---- host-defined resources ----
+
+use crosscomponent::{Borrow, Resource};
+
+/// Host state: a table of open "files" (name, size); reps index into it.
+#[derive(Default)]
+struct Files {
+    open: Vec<Option<(String, u32)>>,
+    log: Vec<String>,
+}
+
+struct File;
+
+const FILE_USER: &str = r#"
+(component
+  (import "my:host/files@1.0.0" (instance $files
+    (export "file" (type (sub resource)))
+    (export "open" (func (param "name" string) (result (own 0))))
+    (export "[method]file.size" (func (param "self" (borrow 0)) (result u32)))
+    (export "close" (func (param "f" (own 0))))))
+  (alias export $files "file" (type $file))
+  (core module $libc
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 1024))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $p i32)
+      global.get $bump local.set $p
+      global.get $bump local.get 3 i32.add global.set $bump
+      local.get $p))
+  (core instance $libc (instantiate $libc))
+  (alias core export $libc "memory" (core memory $mem))
+  (alias core export $libc "realloc" (core func $realloc))
+  (core func $open (canon lower (func $files "open") (memory $mem) (realloc $realloc)))
+  (core func $size (canon lower (func $files "[method]file.size")))
+  (core func $close (canon lower (func $files "close")))
+  (core func $drop (canon resource.drop $file))
+  (core module $m
+    (import "libc" "memory" (memory 1))
+    (import "f" "open" (func $open (param i32 i32) (result i32)))
+    (import "f" "size" (func $size (param i32) (result i32)))
+    (import "f" "close" (func $close (param i32)))
+    (import "f" "drop" (func $drop (param i32)))
+    ;; open a file, read its size twice; close one, drop the other
+    (func (export "run") (param $p i32) (param $n i32) (result i32)
+      (local $a i32) (local $b i32) (local $s i32)
+      local.get $p local.get $n call $open local.set $a
+      local.get $p local.get $n call $open local.set $b
+      local.get $a call $size local.get $b call $size i32.add local.set $s
+      local.get $a call $close
+      local.get $b call $drop
+      local.get $s))
+  (core instance $i (instantiate $m
+    (with "libc" (instance $libc))
+    (with "f" (instance (export "open" (func $open)) (export "size" (func $size))
+                        (export "close" (func $close)) (export "drop" (func $drop))))))
+  (func (export "run") (param "name" string) (result u32)
+    (canon lift (core func $i "run") (memory $mem) (realloc $realloc))))
+"#;
+
+#[wasm_bindgen_test]
+async fn guest_uses_host_defined_resource() {
+    let engine = Engine::new(&Config::default()).unwrap();
+    let mut store = Store::new(&engine, Files::default());
+    let mut linker = Linker::new(&engine);
+    linker
+        .instance("my:host/files@1.0.0")
+        .unwrap()
+        .resource::<File>("file", |f: &mut Files, rep| {
+            let (name, _) = f.open[rep as usize].take().unwrap();
+            f.log.push(format!("dtor {name}#{rep}"));
+        })
+        .unwrap()
+        .func_wrap("open", |f: &mut Files, (name,): (String,)| {
+            let size = name.len() as u32 * 10;
+            f.open.push(Some((name, size)));
+            (Resource::<File>::new_own(f.open.len() as u32 - 1),)
+        })
+        .unwrap()
+        .func_wrap(
+            "[method]file.size",
+            |f: &mut Files, (file,): (Borrow<File>,)| {
+                (f.open[file.rep() as usize].as_ref().unwrap().1,)
+            },
+        )
+        .unwrap()
+        .func_wrap("close", |f: &mut Files, (file,): (Resource<File>,)| {
+            // Ownership came back to the host: free it ourselves.
+            let (name, _) = f.open[file.rep() as usize].take().unwrap();
+            f.log.push(format!("close {name}#{}", file.rep()));
+        })
+        .unwrap();
+
+    let c = Component::new(&engine, &wat::parse_str(FILE_USER).unwrap()).unwrap();
+    let inst = linker.instantiate_async(&mut store, &c).await.unwrap();
+    let run = inst
+        .get_typed_func::<(&str,), (u32,), _>(&mut store, "run")
+        .unwrap();
+    assert_eq!(run.call(&mut store, ("notes",)).unwrap(), (100,));
+    assert_eq!(store.data().log, ["close notes#0", "dtor notes#1"]);
+    assert!(store.data().open.iter().all(Option::is_none));
+}

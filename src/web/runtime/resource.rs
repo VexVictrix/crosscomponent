@@ -1,5 +1,7 @@
 //! Host-side handles to guest resources.
 
+use std::marker::PhantomData;
+
 use super::host_abi::{Lift, Lower, LowerCx};
 use super::host_func::{self, HOST_TABLE};
 use super::{ANY_RESOURCE, Store};
@@ -74,5 +76,109 @@ unsafe impl Lower for BorrowAny {
     }
 }
 
-// Host handles live in the host table; keep the constant referenced.
+/// An owned handle to a resource *implemented by the Rust host*, as seen by
+/// host functions: `rep` is whatever the host chose (typically an index into
+/// a table in the store's data).
+///
+/// - As a **result**, `Resource::new_own(rep)` hands a new resource to the
+///   guest.
+/// - As a **param**, the guest gives up ownership, and the host must
+///   eventually free whatever `rep` refers to.
+///
+/// The Rust type `R` identifies the resource type: register it with
+/// [`super::LinkerInstance::resource`].
+pub struct Resource<R> {
+    rep: u32,
+    _ty: PhantomData<fn() -> R>,
+}
+
+/// A borrowed host resource (`borrow<R>` param of a host function). Borrows
+/// lent to the implementer arrive as the rep itself.
+pub struct Borrow<R> {
+    rep: u32,
+    _ty: PhantomData<fn() -> R>,
+}
+
+impl<R> Resource<R> {
+    pub fn new_own(rep: u32) -> Self {
+        Self {
+            rep,
+            _ty: PhantomData,
+        }
+    }
+    pub fn rep(&self) -> u32 {
+        self.rep
+    }
+}
+
+impl<R> Borrow<R> {
+    pub fn rep(&self) -> u32 {
+        self.rep
+    }
+}
+
+impl<R> std::fmt::Debug for Resource<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Resource({})", self.rep)
+    }
+}
+
+impl<R> std::fmt::Debug for Borrow<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Borrow({})", self.rep)
+    }
+}
+
+impl<R> ComponentType for Resource<R> {
+    fn ty() -> ValType {
+        ValType::Own(ANY_RESOURCE)
+    }
+    const SIZE: u32 = 4;
+    const ALIGN: u32 = 4;
+}
+
+impl<R> ComponentType for Borrow<R> {
+    fn ty() -> ValType {
+        ValType::Borrow(ANY_RESOURCE)
+    }
+    const SIZE: u32 = 4;
+    const ALIGN: u32 = 4;
+}
+
+fn host_type<R: 'static>() -> u32 {
+    host_func::with_resources(|r| r.host_type_of(std::any::TypeId::of::<R>())).unwrap_or_else(
+        || {
+            panic!(
+                "host resource type {} is not registered with this store's linker",
+                std::any::type_name::<R>()
+            )
+        },
+    )
+}
+
+unsafe impl<R: 'static> Lower for Resource<R> {
+    unsafe fn store(&self, dst: *mut u8, _: &mut LowerCx) {
+        let ty = host_type::<R>();
+        let h = host_func::with_resources(|r| r.host_new(ty, self.rep));
+        unsafe { (dst as *mut u32).write_unaligned(h) }
+    }
+}
+
+unsafe impl<R: 'static> Lift for Resource<R> {
+    unsafe fn load(src: *const u8) -> Self {
+        let h = unsafe { (src as *const u32).read_unaligned() };
+        let ty = host_type::<R>();
+        Self::new_own(host_func::with_resources(|r| r.host_take(ty, h)))
+    }
+}
+
+unsafe impl<R: 'static> Lift for Borrow<R> {
+    unsafe fn load(src: *const u8) -> Self {
+        Self {
+            rep: unsafe { (src as *const u32).read_unaligned() },
+            _ty: PhantomData,
+        }
+    }
+}
+
 const _: u32 = HOST_TABLE;
